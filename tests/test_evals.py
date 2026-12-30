@@ -47,7 +47,7 @@ def test_sheet_then_predict_then_score(folder, capsys):
 
     run.predict(pause=0)
     saved = sorted(p.name for p in (folder / "replies" / "mock").iterdir())
-    assert len(saved) == 2 * run.REPEATS
+    assert len(saved) == 2 * run.REPEATS + 1 and "a.refine.json" in saved  # one clean-up per clip
     capsys.readouterr()
     run.predict(pause=0)  # everything is saved, so nothing is asked again
     assert capsys.readouterr().out == ""
@@ -55,7 +55,12 @@ def test_sheet_then_predict_then_score(folder, capsys):
     results = run.score("mock")
     assert results[("dev", "evenly spaced")]["recall"] == 0.5  # line 6 of the two marked ones
     assert results[("dev", "v2")]["usable"] == 1 and results[("dev", "v2")]["recall"] == 1.0  # most words last
+    assert results[("dev", "v2")]["cleaned"] == 1  # the stand-in returns every line
     assert "| Usable replies |" in run.table(results)
+
+    sheet.unlink()  # before anything is marked, the other measures are still reported
+    assert "precision" not in run.score("mock")[("dev", "v2")]
+    assert run.score("mock")[("dev", "v2")]["usable"] == 1
 
 
 def test_the_two_variants_send_what_each_version_sent():

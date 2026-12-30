@@ -3,7 +3,8 @@
   python evals/run.py fetch        download the clips listed in clips.json into Data/eval (not in Git)
   python evals/run.py transcribe   speech to text, saved in evals/transcripts
   python evals/run.py sheet        write evals/labels.csv; mark the key lines in its 'important' column
-  python evals/run.py predict      ask the model (old and new prompt, 3 times per clip), save every reply
+  python evals/run.py predict      ask the model (old and new prompt, 3 times per clip, and one
+                                   clean-up per clip), save every reply
   python evals/run.py score        print the results table from the saved replies; no network
 
 'predict' stops at the first quota error and carries on where it left off next time."""
@@ -111,7 +112,10 @@ def sheet() -> None:
 
 def labels() -> dict:
     marked = {}
-    with open(FOLDER / "labels.csv", newline="", encoding="utf-8-sig") as f:
+    if not (FOLDER / "labels.csv").exists():
+        return marked  # the measures that need no marks can still be scored
+    # A spreadsheet may save another encoding; the columns read here are plain ASCII.
+    with open(FOLDER / "labels.csv", newline="", encoding="utf-8-sig", errors="replace") as f:
         for row in csv.DictReader(f):
             if row["important"].strip():
                 marked.setdefault(row["clip"], set()).add(int(row["line"]))
@@ -150,6 +154,21 @@ def predict(pause: float) -> None:
                                encoding="utf-8", newline="\n")
                 print(f"{out.name}: {usage.seconds:.0f} s")
                 time.sleep(pause)
+    for clip in clips():  # the clean-up step, once per clip
+        out = folder / f"{clip['id']}.refine.json"
+        if out.exists():
+            continue
+        usage = llm.Usage()
+        try:
+            cleaned, kept = analyze.refine([s["text"] for s in transcript(clip["id"])], usage=usage)
+        except llm.QuotaExhausted:
+            sys.exit("Quota used up. Run 'predict' again later; saved replies are kept.")
+        out.write_text(json.dumps({"clip": clip["id"], "model": usage.model, "kept_original": kept,
+                                   "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+                                   "seconds": usage.seconds, "lines": cleaned}, indent=1) + "\n",
+                       encoding="utf-8", newline="\n")
+        print(f"{out.name}: {usage.seconds:.0f} s, {kept} lines kept as heard")
+        time.sleep(pause)
 
 
 # ---------------------------------------------------------------- scoring
@@ -191,6 +210,10 @@ def score(model: str = None) -> dict:
             entry = results.setdefault((clip["split"], "evenly spaced"), {})
             for name, value in pick_scores(even_picks(lines), lines, wanted).items():
                 entry.setdefault(name, []).append(value)
+        cleanup = FOLDER / "replies" / model / f"{clip['id']}.refine.json"
+        if cleanup.exists():
+            kept = json.loads(cleanup.read_text(encoding="utf-8"))["kept_original"]
+            results.setdefault((clip["split"], "v2"), {}).setdefault("cleaned", []).append(1 - kept / len(lines))
         for path in sorted((FOLDER / "replies" / model).glob(f"{clip['id']}__*.json")):
             saved = json.loads(path.read_text(encoding="utf-8"))
             entry = results.setdefault((clip["split"], saved["variant"]), {})
@@ -213,6 +236,7 @@ def score(model: str = None) -> dict:
 
 MEASURES = [("precision", "Picked lines that were marked"), ("recall", "Marked lines that were picked"),
             ("recall_in_clips", "Marked lines inside a cut clip"), ("usable", "Usable replies"),
+            ("cleaned", "Transcript lines the clean-up returned"),
             ("visual", "Introductions with visual wording"), ("personal", "Introductions with a personal story"),
             ("new_number", "Introductions with a number not in the transcript"),
             ("seconds", "Seconds per call"), ("input_tokens", "Input tokens per call"),

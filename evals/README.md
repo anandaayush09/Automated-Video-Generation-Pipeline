@@ -21,7 +21,9 @@ uv run python evals/run.py score        # offline, from the saved replies
 - **v1**: the first prompt and brief, which asked for remarks about the picture.
 - **v2**: the current prompt, limited to the transcript.
 
+The clean-up step runs once per clip, and the share of lines it returns is reported.
+
 ## Limits
 - 12 clips, one person's marks, one kind of video (narrated, English, a single speaker). Treat small differences as noise.
 - The wording checks look for phrases and for numbers that are not in the transcript. They miss invented claims in other words.
-- The transcripts are raw speech-to-text output, without the clean-up step.
+- The moments are chosen from raw speech-to-text output, not from cleaned-up lines.

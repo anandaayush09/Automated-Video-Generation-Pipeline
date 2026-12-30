@@ -28,3 +28,7 @@ dev = [
 
 [tool.uv]
 package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]  # tests import the modules in the project folder
+testpaths = ["tests"]

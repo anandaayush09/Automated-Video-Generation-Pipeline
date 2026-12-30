@@ -24,6 +24,7 @@ The client uploads the video, then stops so you can edit the transcript (`--yes`
 - The transcript text is sent to Gemini. On the free tier Google may use it to improve its products ([pricing page](https://ai.google.dev/gemini-api/docs/pricing), read 29 December 2026), so do not use it for private recordings.
 - The server listens on `127.0.0.1`, refuses requests made by other websites, and will not start on a network address unless `API_KEY` is set. With a key set, send it as the `X-API-Key` header.
 - Uploads are limited by `MAX_UPLOAD_MB` (500) and `MAX_VIDEO_MINUTES` (60).
+- One job runs at a time. At most `MAX_PENDING_JOBS` (5) can be waiting or running; more get HTTP 429. One ffmpeg run is stopped after `MEDIA_TIMEOUT_SECONDS` (900).
 
 ## Endpoints
 | Method | Path | What it does |

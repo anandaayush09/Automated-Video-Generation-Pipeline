@@ -233,3 +233,18 @@ def test_whisper_can_read_audio_with_the_locked_libraries(tmp_path):
     subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=duration=2", "-ar", "16000", "-ac", "1", str(wav)],
                    check=True, capture_output=True)
     assert len(decode_audio(str(wav))) == 32000
+
+
+@pytest.mark.parametrize("platform, program", [("linux", "/usr/bin/espeak-ng"), ("win32", None)])
+def test_linux_speaks_with_espeak_and_others_with_pyttsx3(tmp_path, monkeypatch, platform, program):
+    ran = []
+
+    def fake_run(cmd, **kwargs):
+        ran.append(cmd)
+        (tmp_path / "out.wav").write_bytes(b"0" * 2000)
+
+    monkeypatch.setattr(main.sys, "platform", platform)
+    monkeypatch.setattr(main.shutil, "which", lambda name: program)
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    main.synthesize_speech("hello", str(tmp_path / "out.wav"))
+    assert ran[0][0] == (program or main.sys.executable)

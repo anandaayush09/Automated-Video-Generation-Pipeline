@@ -399,9 +399,14 @@ _TTS_SCRIPT = (
 
 
 def synthesize_speech(text: str, wav_path: str) -> None:
-    """Offline text-to-speech into a WAV file (pyttsx3: Windows SAPI, macOS, or espeak on Linux)."""
-    subprocess.run([sys.executable, "-c", _TTS_SCRIPT, TTS_VOICE, str(TTS_RATE), wav_path],
-                   input=text, encoding="utf-8", check=True, capture_output=True, timeout=180)
+    """Offline text-to-speech into a WAV file: pyttsx3 (Windows and macOS voices), or the espeak-ng
+    program on Linux, where pyttsx3 could finish without writing anything."""
+    espeak = shutil.which("espeak-ng") if sys.platform.startswith("linux") else None
+    if espeak:
+        cmd = [espeak, "--stdin", "-w", wav_path, "-s", str(TTS_RATE)] + (["-v", TTS_VOICE] if TTS_VOICE else [])
+    else:
+        cmd = [sys.executable, "-c", _TTS_SCRIPT, TTS_VOICE, str(TTS_RATE), wav_path]
+    subprocess.run(cmd, input=text, encoding="utf-8", check=True, capture_output=True, timeout=180)
     if not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 1000:
         raise RuntimeError("Text-to-speech produced no audio (is a system voice installed?)")
 

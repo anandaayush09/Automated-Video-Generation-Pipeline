@@ -116,7 +116,7 @@ def test_default_run_keeps_the_transcript_on_this_computer(tmp_path, monkeypatch
     _make_clip(clip, 640, 360, seconds=10)
     monkeypatch.setattr(main, "google_services", _no_google)
     monkeypatch.setattr(main, "transcribe_audio", lambda path: [{"start": 1.0, "end": 4.0, "text": "hello there"}])
-    monkeypatch.setattr(analyze, "refine", lambda texts, usage=None, chunk_size=300: (texts, 0))
+    monkeypatch.setattr(analyze, "refine", lambda texts, usage=None, chunk_size=100: (texts, 0))
 
     response = _upload(clip.read_bytes(), name="..\\..\\my talk.mp4")
     assert response.status_code == 200, response.text

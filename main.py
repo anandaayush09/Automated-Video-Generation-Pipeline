@@ -55,7 +55,7 @@ WHISPER_THREADS = int(os.getenv("WHISPER_THREADS", "4"))  # 8 was no faster than
 WHISPER_BATCH_SIZE = int(os.getenv("WHISPER_BATCH_SIZE", "1"))  # audio chunks decoded together; 1 = sequential
 AVATAR_CONCURRENCY = int(os.getenv("AVATAR_CONCURRENCY", os.getenv("HEYGEN_CONCURRENCY", "3")))  # renders in flight at once
 CUT_WORKERS = int(os.getenv("CUT_WORKERS", max(1, min(4, (os.cpu_count() or 4) // 2))))
-REFINE_CHUNK_LINES = int(os.getenv("REFINE_CHUNK_LINES", "300"))
+REFINE_CHUNK_LINES = int(os.getenv("REFINE_CHUNK_LINES", "100"))
 SHARE_WITH_EMAIL = os.getenv("SHARE_WITH_EMAIL")  # with sheets: the one address each sheet is shared with
 DATA_DIR = os.getenv("DATA_DIR", "./Data")
 AVATAR_CACHE_DIR = os.path.join(DATA_DIR, "avatar_cache")

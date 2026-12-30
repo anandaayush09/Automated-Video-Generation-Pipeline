@@ -39,7 +39,7 @@ def tagged(lines: list) -> str:
 
 
 # ---------------------------------------------------------------- clean-up
-def refine(texts: list, usage: llm.Usage = None, chunk_size: int = 300) -> tuple:
+def refine(texts: list, usage: llm.Usage = None, chunk_size: int = 100) -> tuple:
     """Clean up each line of a transcript. Returns (lines, how many kept their original text because
     the reply had no line for them, or one much longer than what was said).
 

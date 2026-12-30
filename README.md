@@ -16,8 +16,8 @@ To try it without any key: `uv run python scripts/demo.py`. It speaks a sample v
 
 ## Run
 ```bash
-uv run python main.py                  # API on http://127.0.0.1:8000 (interactive docs at /docs)
-uv run python client.py my_video.mp4   # in a second terminal
+uv run narrator-server            # API on http://127.0.0.1:8000 (interactive docs at /docs)
+uv run narrator my_video.mp4      # in a second terminal
 ```
 The client uploads the video, then stops so you can edit the transcript (`--yes` skips that). Output lands in `Data/Final_videos/` (git-ignored).
 
@@ -49,11 +49,11 @@ See `.env.example`. Never commit `.env` or any `*.json` key (they are in `.gitig
 
 ## Speed and measuring it
 - Narrator clips are produced in parallel (`AVATAR_CONCURRENCY`), identical scripts reuse `Data/avatar_cache/`, and clips are cut in parallel. Each clip is encoded twice (when cut, then when joined to its introduction) and the final join copies the streams. Whisper stays sequential by default (`WHISPER_BATCH_SIZE`). Every stage logs `[TIMING] stage=... seconds=...`.
-- `uv run python bench.py --label NAME` times audio extraction, Whisper and composition on `test_videos/*.mp4` without HeyGen or Gemini calls; `uv run python bench.py --compare before after` prints the change. It needs your own videos and a sample narrator clip at `Data/bench/avatar_sample.mp4`; neither is included.
+- `uv run python scripts/bench.py --label NAME` times audio extraction, Whisper and composition on `test_videos/*.mp4`, or on two videos it makes itself, without calling HeyGen or a language model; `uv run python scripts/bench.py --compare before after` prints the change.
 - Tests: `uv run pytest -q` (needs ffmpeg for the composition tests).
 
 ## Narrator provider (no HeyGen account needed)
-`AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (Windows and macOS voices through pyttsx3; on Linux install `espeak-ng`), then plays the original clip. While the voice speaks it shows a drawn presenter whose mouth follows the loudness of the sound; set `AVATAR_STYLE=waveform` for a waveform, or `AVATAR_IMAGE` for your own picture. It is free and offline. The mouth is not matched to the words, so this is not lip sync. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in `main.py`.
+`AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (Windows and macOS voices through pyttsx3; on Linux install `espeak-ng`), then plays the original clip. While the voice speaks it shows a drawn presenter whose mouth follows the loudness of the sound; set `AVATAR_STYLE=waveform` for a waveform, or `AVATAR_IMAGE` for your own picture. It is free and offline. The mouth is not matched to the words, so this is not lip sync. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in [narrate.py](src/video_narrator/narrate.py).
 
 ## Built with
 FastAPI (MIT), Uvicorn (BSD-3-Clause), faster-whisper (MIT), google-genai (Apache-2.0), PyAV (BSD-3-Clause), google-api-python-client (Apache-2.0), pyttsx3 (MPL-2.0), Pillow (MIT-CMU), Requests (Apache-2.0) and [FFmpeg](https://ffmpeg.org/), which you install separately.

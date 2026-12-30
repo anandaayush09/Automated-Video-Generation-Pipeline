@@ -3318,7 +3318,7 @@ wheels = [
 [[package]]
 name = "video-narration"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "av" },
     { name = "fastapi" },

@@ -17,12 +17,9 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from video_narrator import analyze, llm, store
 
-import analyze  # noqa: E402
-import llm  # noqa: E402
-import transcripts  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
 
 FOLDER = ROOT / "evals"
 MEDIA = ROOT / "Data" / "eval"
@@ -80,16 +77,16 @@ def fetch() -> None:
 
 
 def transcribe() -> None:
-    import main  # the same speech-to-text settings as the service
+    from video_narrator import media, transcribe as speech  # the same speech-to-text settings as the service
     (FOLDER / "transcripts").mkdir(parents=True, exist_ok=True)
     for clip in clips():
         out = FOLDER / "transcripts" / f"{clip['id']}.json"
         if out.exists():
             continue
         audio = MEDIA / f"{clip['id']}.wav"
-        main.extract_audio_with_ffmpeg(str(MEDIA / f"{clip['id']}.mp4"), str(audio))
+        media.extract_audio_with_ffmpeg(str(MEDIA / f"{clip['id']}.mp4"), str(audio))
         lines = [{"start": round(s["start"], 2), "end": round(s["end"], 2), "text": s["text"].strip()}
-                 for s in main.transcribe_audio(str(audio))]
+                 for s in speech.transcribe_audio(str(audio))]
         audio.unlink()
         out.write_text(json.dumps(lines, indent=1) + "\n", encoding="utf-8", newline="\n")
         print(f"{clip['id']}: {len(lines)} lines")
@@ -106,7 +103,7 @@ def sheet() -> None:
             for n, line in enumerate(transcript(clip["id"])):
                 text = line["text"]
                 writer.writerow([clip["id"], n, f"{line['start']:.0f}", "",
-                                 "'" + text if text.startswith(transcripts.FORMULA_STARTS) else text])
+                                 "'" + text if text.startswith(store.FORMULA_STARTS) else text])
     print(f"Mark up to {MAX_LABELS} lines per clip with an x in the 'important' column of {path}")
 
 

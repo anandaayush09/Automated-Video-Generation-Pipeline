@@ -1,14 +1,14 @@
 """Free benchmark of the local pipeline stages: no HeyGen credits, no Gemini calls.
 
 For each video it times (1) audio extraction, (2) Whisper transcription, (3) clip cutting + composition
-with a stored avatar clip standing in for HeyGen. Results go to Data/bench/results_<label>.json.
+with a stored narrator clip. Results go to Data/bench/results_<label>.json.
 
-  python bench.py --label before                       # all videos in test_videos/
-  python bench.py --label after --videos test_videos/basics.mp4
-  python bench.py --label before --module-path Data/bench/baseline_code   # benchmark an older main.py
-  python bench.py --compare before after               # per-stage % change
+  uv run python scripts/bench.py --label before        # all videos in test_videos/, or two made-up ones
+  uv run python scripts/bench.py --label after --videos test_videos/basics.mp4
+  uv run python scripts/bench.py --compare before after    # per-stage % change
 
-Run from the GenAI folder. Run once per code version; compare the two JSON files.
+Without your own videos it makes two, with speech from your system voice. Run from the project folder, once
+per code version (check out the older commit for "before"), then compare the two JSON files.
 """
 import argparse
 import glob
@@ -20,7 +20,7 @@ import sys
 import time
 from collections import defaultdict
 
-main = None  # imported in __main__ after --module-path is applied (lets us benchmark older code)
+from video_narrator import compose, config, media, narrate, transcribe
 
 OUT_DIR = os.path.join("Data", "bench")
 AVATAR = os.path.join(OUT_DIR, "avatar_sample.mp4")  # 640x360 stand-in for a HeyGen render
@@ -65,37 +65,65 @@ def sub_stage_totals(timings):
     return {k: round(v, 2) for k, v in totals.items()}
 
 
+SENTENCES = ("Welcome to this short talk about growing tomatoes at home. Choose a sunny place. Use a deep pot "
+             "with holes in the bottom. Water the soil in the morning and keep the leaves dry. ")
+
+
+def make_video(path, repeats):
+    """A 1280x720 test picture with spoken sentences, for measuring without videos of your own."""
+    speech = path + ".wav"
+    narrate.synthesize_speech(SENTENCES * repeats, speech)
+    media.run_media(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-i", speech,
+                     "-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                     "-c:a", "aac", "-ar", "44100", path])
+    os.remove(speech)
+    return path
+
+
+def sample_videos():
+    found = sorted(glob.glob(os.path.join("test_videos", "*.mp4")))
+    if found:
+        return found
+    folder = os.path.join(OUT_DIR, "clips")
+    os.makedirs(folder, exist_ok=True)
+    paths = []
+    for name, repeats in (("made_up_short.mp4", 5), ("made_up_long.mp4", 15)):
+        path = os.path.join(folder, name)
+        paths.append(path if os.path.isfile(path) else make_video(path, repeats))
+    return paths
+
+
 def bench_video(path):
     name = os.path.basename(path)
-    duration = main.get_video_duration(path)
+    duration = media.get_video_duration(path)
     row = {"video": name, "video_seconds": round(duration, 1)}
     wav = os.path.join(OUT_DIR, f"{name}.wav")
 
     t = time.perf_counter()
-    main.extract_audio_with_ffmpeg(path, wav)
+    media.extract_audio_with_ffmpeg(path, wav)
     row["extract_s"] = round(time.perf_counter() - t, 2)
     row["wav_mb"] = round(os.path.getsize(wav) / 1e6, 1)
 
     t = time.perf_counter()
-    segments = main.transcribe_audio(wav)
+    segments = transcribe.transcribe_audio(wav)
     row["transcribe_s"] = round(time.perf_counter() - t, 2)
     row["segments"] = len(segments)
     row["words"] = sum(len(s["text"].split()) for s in segments)
     row["transcript"] = [s["text"].strip() for s in segments]
     os.remove(wav)
 
-    main.TIMINGS.clear()
+    media.TIMINGS.clear()
     cache = os.path.join(OUT_DIR, "avatar_cache_bench")
     shutil.rmtree(cache, ignore_errors=True)  # every video does the same work: no cache hits across videos
-    main.AVATAR_CACHE_DIR = cache
+    config.AVATAR_CACHE_DIR = cache
     out = os.path.join(OUT_DIR, f"out_{name}")
     t = time.perf_counter()
-    main.AvatarVideoComposer().create_narrated_video(
+    compose.AvatarVideoComposer().create_narrated_video(
         original_video=path, analyzed_segments=fake_segments(duration),
         avatar_generator=FakeAvatarGenerator(), output_path=out)
     row["compose_s"] = round(time.perf_counter() - t, 2)
-    row["compose_stages"] = sub_stage_totals(main.TIMINGS)
-    row["out_seconds"] = round(main.get_video_duration(out), 1)
+    row["compose_stages"] = sub_stage_totals(media.TIMINGS)
+    row["out_seconds"] = round(media.get_video_duration(out), 1)
     row["out_mb"] = round(os.path.getsize(out) / 1e6, 1)
     row["total_s"] = round(row["extract_s"] + row["transcribe_s"] + row["compose_s"], 2)
     return row
@@ -103,9 +131,13 @@ def bench_video(path):
 
 def run(label, videos):
     t = time.perf_counter()
-    main.get_whisper_model()  # load once, outside the timed stages
+    transcribe.get_whisper_model()  # load once, outside the timed stages
     load_s = round(time.perf_counter() - t, 2)
     os.makedirs(OUT_DIR, exist_ok=True)
+    if not os.path.isfile(AVATAR):  # any 640x360 clip with sound will do as the narrator
+        media.run_media(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25", "-f", "lavfi", "-i",
+                         "sine=frequency=300", "-t", "8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                         "-ar", "44100", AVATAR])
     rows = []
     for v in videos:
         print(f"== {v}", flush=True)
@@ -156,15 +188,10 @@ if __name__ == "__main__":
     ap.add_argument("--label")
     ap.add_argument("--videos", nargs="*")
     ap.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
-    ap.add_argument("--module-path", help="folder containing the main.py to benchmark (default: this folder)")
     args = ap.parse_args()
-    if args.module_path:
-        sys.path.insert(0, os.path.abspath(args.module_path))
     if args.compare:
         compare(*args.compare)
     elif args.label:
-        import main as _main
-        main = _main
-        run(args.label, args.videos or sorted(glob.glob(os.path.join("test_videos", "*.mp4"))))
+        run(args.label, args.videos or sample_videos())
     else:
         ap.error("give --label or --compare")

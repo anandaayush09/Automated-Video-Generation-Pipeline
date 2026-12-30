@@ -9,11 +9,11 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-import llm
+from . import llm
 
 logger = logging.getLogger(__name__)
 
-PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts"
 REFINE_PROMPT = "refine_v1"
 ANALYZE_PROMPT = "analyze_v2"
 MIN_CLIP_SECONDS = 10.0  # shortest clip cut from the original (matches the composer)

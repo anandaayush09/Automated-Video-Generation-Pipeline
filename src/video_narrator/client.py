@@ -1,7 +1,6 @@
-#!/usr/bin/env python3
 """Upload a video to the local backend, then ask it to build the avatar-narrated cut.
 
-Usage: python client.py path/to/video.mp4 [--yes]   (start the server first: python main.py)
+Usage: narrator path/to/video.mp4 [--yes]   (start the server first: narrator-server)
 """
 import argparse
 import os

@@ -7,10 +7,8 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from google.genai import errors, types
 
-import analyze
-import llm
-import main
-from test_pipeline import _FakeAvatar, _make_clip, needs_ffmpeg
+from video_narrator import analyze, api, config, jobs, llm, media, narrate, transcribe
+from helpers import _FakeAvatar, _make_clip, needs_ffmpeg
 
 SEGMENTS = [{"start": n * 30.0, "end": n * 30.0 + 8, "text": f"point number {n} about the launch"} for n in range(4)]
 
@@ -46,8 +44,8 @@ def test_the_json_array_is_found_in_a_reply(reply):
 
 def test_the_schema_requires_every_field_and_the_sdk_accepts_it():
     """Without "required", a model has returned items that lacked the narration script."""
-    config = types.GenerateContentConfig(response_mime_type="application/json", response_json_schema=analyze.SCHEMA)
-    assert config.response_json_schema == analyze.SCHEMA
+    options = types.GenerateContentConfig(response_mime_type="application/json", response_json_schema=analyze.SCHEMA)
+    assert options.response_json_schema == analyze.SCHEMA
     assert set(analyze.SCHEMA["items"]["required"]) == set(analyze.Pick.model_fields)
 
 
@@ -208,9 +206,9 @@ def test_a_used_up_quota_is_not_retried(monkeypatch):
 def _api(monkeypatch, tmp_path):
     for name, value in {"API_KEY": "", "ALLOWED_ORIGINS": [], "ALLOWED_HOSTS": [], "TRANSCRIPT_STORE": "local",
                         "DATA_DIR": str(tmp_path / "Data"), "AVATAR_CACHE_DIR": str(tmp_path / "cache")}.items():
-        monkeypatch.setattr(main, name, value)
+        monkeypatch.setattr(config, name, value)
     monkeypatch.setenv("LLM_PROVIDER", "mock")
-    return TestClient(main.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+    return TestClient(api.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
 
 
 @needs_ffmpeg
@@ -219,23 +217,23 @@ def test_a_whole_run_with_the_stand_in_model(tmp_path, monkeypatch):
     source, narrator = tmp_path / "talk.mp4", tmp_path / "narrator.mp4"
     _make_clip(source, 640, 360, seconds=40)
     _make_clip(narrator, 640, 360, seconds=3)
-    monkeypatch.setattr(main, "transcribe_audio", lambda path: [
+    monkeypatch.setattr(transcribe, "transcribe_audio", lambda path: [
         {"start": 2.0, "end": 8.0, "text": "um we begin with the plan"},
         {"start": 25.0, "end": 31.0, "text": "and then the launch happens"}])
-    monkeypatch.setattr(main, "make_avatar_generator", lambda: _FakeAvatar(str(narrator)))
+    monkeypatch.setattr(narrate, "make_avatar_generator", lambda: _FakeAvatar(str(narrator)))
 
     upload = client.post("/process-video", files={"file": ("talk.mp4", source.read_bytes(), "video/mp4")})
     assert upload.status_code == 200, upload.text
     assert upload.json()["lines_kept_original"] == 0 and upload.json()["llm"]["model"] == "mock"
 
-    result = main.run_create_video(upload.json()["transcript_id"], "brief", "a", "v")
+    result = jobs.run_create_video(upload.json()["transcript_id"], "brief", "a", "v")
     assert result["segments_used"] == 2 and result["segments_failed"] == 0
-    assert main.get_video_duration(result["final_video_path"]) > 20
+    assert media.get_video_duration(result["final_video_path"]) > 20
 
 
 def test_a_model_failure_fails_the_job_with_the_reason(tmp_path, monkeypatch):
     _api(monkeypatch, tmp_path)
-    monkeypatch.setattr(main, "load_transcript",
+    monkeypatch.setattr(jobs, "load_transcript",
                         lambda i: ({"video": "x.mp4"}, [[0, 1.0, 4.0, "", "", "hi", "hi"]]))
     for error, status in ((llm.QuotaExhausted("quota"), 503), (analyze.UnusableReply("bad reply"), 502)):
         def fail(*args, _error=error, **kwargs):
@@ -243,5 +241,5 @@ def test_a_model_failure_fails_the_job_with_the_reason(tmp_path, monkeypatch):
 
         monkeypatch.setattr(analyze, "pick_segments", fail)
         with pytest.raises(HTTPException) as failed:
-            main.run_create_video("abc", "brief", "a", "v")
+            jobs.run_create_video("abc", "brief", "a", "v")
         assert failed.value.status_code == status and failed.value.detail == str(error)

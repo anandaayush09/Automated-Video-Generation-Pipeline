@@ -4,8 +4,14 @@ Each transcript also has a small JSON record naming the uploaded video it came f
 transcript id and never by anything a sheet or a request says."""
 import csv
 import json
+import logging
 import os
 import re
+import threading
+from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+
+logger = logging.getLogger(__name__)
 
 ID_PATTERN = r"^[A-Za-z0-9_-]{1,100}$"
 HEADER = ["SegmentID", "Start", "End", "New Start", "New End", "Original", "Refined", "Pause at end(sec)",
@@ -78,3 +84,35 @@ def create_sheet(sheets, drive, title: str, rows: list, share_with: str) -> str:
 def read_sheet(sheets, sheet_id: str) -> list:
     """The data rows, without the header."""
     return sheets.spreadsheets().values().get(spreadsheetId=sheet_id, range="A2:G").execute().get("values", [])
+
+
+# Google Sheets/Drive clients are only needed with TRANSCRIPT_STORE=sheets and are created on first use.
+# One pair per thread: the HTTP client underneath is not safe to share between threads.
+_google = threading.local()
+
+
+def google_services():
+    if not hasattr(_google, "services"):
+        _google.services = _build_google_services()
+    return _google.services
+
+
+def _build_google_services():
+    key_path = os.getenv("GOOGLE_SA_KEY_PATH")
+    if not key_path or not os.path.isfile(key_path):
+        raise FileNotFoundError("Google Service Account key file not found or path is not set correctly.")
+    with open(key_path) as f:
+        sa_info = json.load(f)
+    logger.info(f"\U0001f510 Loaded Google credentials from: {key_path}")
+    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+    credentials = Credentials.from_service_account_info(sa_info, scopes=scopes)
+    return (build('sheets', 'v4', credentials=credentials, cache_discovery=False),
+            build('drive', 'v3', credentials=credentials))
+
+
+def sheets_api():
+    return google_services()[0]
+
+
+def drive_api():
+    return google_services()[1]

@@ -2,29 +2,35 @@
 
 A FastAPI service that turns a video into a shorter cut with a spoken introduction before each of its key moments.
 
-**Pipeline:** upload -> ffmpeg audio -> faster-whisper transcript -> Gemini clean-up -> Google Sheet -> Gemini picks key segments and writes narration -> a narrator clip per segment (your computer's voice by default) -> ffmpeg joins each introduction to its original clip.
+**Pipeline:** upload -> ffmpeg audio -> faster-whisper transcript -> Gemini clean-up -> a transcript file you can edit -> Gemini picks key segments and writes narration -> a narrator clip per segment (your computer's voice by default) -> ffmpeg joins each introduction to its original clip.
 
 ## Setup
-Prereqs: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 if needed), [ffmpeg](https://ffmpeg.org/) (with `ffprobe`) on your PATH, a Gemini API key, and a Google service-account JSON key with the Sheets and Drive APIs enabled. A HeyGen API key is needed only with `AVATAR_PROVIDER=heygen`.
+Prereqs: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 if needed), [ffmpeg](https://ffmpeg.org/) (with `ffprobe`) on your PATH, and a Gemini API key. A Google service-account key is needed only with `TRANSCRIPT_STORE=sheets`, and a HeyGen key only with `AVATAR_PROVIDER=heygen`.
 
 ```bash
 uv sync                         # creates .venv from uv.lock
-cp .env.example .env            # then fill in the keys; put your service-account JSON next to main.py
+cp .env.example .env            # then fill in the Gemini key
 ```
 
 ## Run
 ```bash
 uv run python main.py                  # API on http://127.0.0.1:8000 (interactive docs at /docs)
-uv run python client.py my_video.mp4   # in a second terminal: upload, then follow the job until the video is built
+uv run python client.py my_video.mp4   # in a second terminal
 ```
-Output lands in `Data/Final_videos/` (git-ignored). Set `HOST=0.0.0.0` only if you really want it reachable from the network: the API has no authentication.
+The client uploads the video, then stops so you can edit the transcript (`--yes` skips that). Output lands in `Data/Final_videos/` (git-ignored).
+
+## Privacy and access
+- Videos and transcripts stay in `Data/` on your computer. With `TRANSCRIPT_STORE=sheets`, each sheet is shared with `SHARE_WITH_EMAIL` only.
+- The transcript text is sent to Gemini. On the free tier Google may use it to improve its products ([pricing page](https://ai.google.dev/gemini-api/docs/pricing), read 29 December 2026), so do not use it for private recordings.
+- The server listens on `127.0.0.1`, refuses requests made by other websites, and will not start on a network address unless `API_KEY` is set. With a key set, send it as the `X-API-Key` header.
+- Uploads are limited by `MAX_UPLOAD_MB` (500) and `MAX_VIDEO_MINUTES` (60).
 
 ## Endpoints
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/process-video` | Multipart `file`. Transcribes, refines, creates a Google Sheet that anyone with the link can read, returns `spreadsheetId`. |
-| GET | `/fetch-segments?sheetId=` | Returns the sheet's transcript rows. |
-| POST | `/create-narrated-video` | JSON `{sheetId, query?, avatar_id?, voice_id?}`. Queues a background job and returns `{job_id, status_url}` (HTTP 202) at once. |
+| POST | `/process-video` | Multipart `file`. Transcribes, cleans up and stores the transcript; returns `transcript_id` and where it is. |
+| GET | `/fetch-segments?transcript_id=` | Returns the transcript rows. |
+| POST | `/create-narrated-video` | JSON `{transcript_id, query?, avatar_id?, voice_id?}`. Queues a background job and returns `{job_id, status_url}` (HTTP 202) at once. |
 | GET | `/jobs/{job_id}` | Job status: `queued`, `running` (with `stage`), `done` (with `result.final_video_path`) or `failed` (with `error`); also per-stage `timings`. |
 | POST | `/create-highlight-video` | Legacy alias of the above. |
 

@@ -196,7 +196,7 @@ def test_create_returns_job_id_then_status_reaches_done(monkeypatch):
     monkeypatch.setattr(main, "HEYGEN_API_KEY", "test-key")
     monkeypatch.setattr(main, "run_create_video",
                         lambda sheet_id, query, avatar_id, voice_id, progress=None: (progress("composing"), {"final_video_path": "x.mp4"})[1])
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
     resp = client.post("/create-narrated-video", json={"sheetId": "abc"})
     assert resp.status_code == 202
     job_id = resp.json()["job_id"]

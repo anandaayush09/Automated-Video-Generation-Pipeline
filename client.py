@@ -20,16 +20,8 @@ POLL_SECONDS = 2  # how often to ask the server for job progress
 TIMEOUT = 30  # seconds for a short request
 UPLOAD_TIMEOUT = 3600  # the upload request also transcribes, which can take a long while
 
-# Instruction passed to Gemini when it picks segments and writes the narration.
-NARRATION_QUERY = (
-    "Identify the most important segments in the transcript and write narration that sounds like "
-    "a friendly human presenter is guiding the viewer while watching the footage together.\n\n"
-    "- Use casual, conversational language.\n"
-    "- Refer directly to what's happening in the video at that moment.\n"
-    "- Flow naturally into explanations without rigid structure.\n"
-    "- Include small pauses, varied pacing, and occasional light commentary.\n"
-    "- Make it feel spontaneous and reactive, not scripted."
-)
+# Which moments matter. What the narration may say is fixed in prompts/analyze_v2.txt.
+NARRATION_QUERY = "Pick the moments a first-time viewer should not miss."
 
 
 def fail(msg: str, resp: requests.Response) -> None:

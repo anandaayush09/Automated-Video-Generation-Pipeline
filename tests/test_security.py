@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+import analyze
 import main
 import transcripts
 from test_pipeline import _make_clip, needs_ffmpeg
@@ -115,7 +116,7 @@ def test_default_run_keeps_the_transcript_on_this_computer(tmp_path, monkeypatch
     _make_clip(clip, 640, 360, seconds=10)
     monkeypatch.setattr(main, "google_services", _no_google)
     monkeypatch.setattr(main, "transcribe_audio", lambda path: [{"start": 1.0, "end": 4.0, "text": "hello there"}])
-    monkeypatch.setattr(main, "refine_in_chunks", lambda header, lines: lines)
+    monkeypatch.setattr(analyze, "refine", lambda texts, usage=None, chunk_size=300: (texts, 0))
 
     response = _upload(clip.read_bytes(), name="..\\..\\my talk.mp4")
     assert response.status_code == 200, response.text
@@ -169,8 +170,7 @@ def test_the_video_comes_from_our_record_not_from_outside(tmp_path, monkeypatch)
     with open(os.path.join(folder, "abc.json"), encoding="utf-8") as f:
         assert json.load(f)["video"] == "secret.mp4"
 
-    monkeypatch.setattr(main.SegmentAnalyzer, "analyze_segments_for_avatar_commentary", lambda *a: [
-        {"estimated_duration": 1, "script_complexity": "simple", "topic_summary": "t"}])
+    monkeypatch.setattr(analyze, "pick_segments", lambda *a: [{"estimated_duration": 1, "topic_summary": "t"}])
     with pytest.raises(main.HTTPException) as missing:
         main.run_create_video("abc", "q", "a", "v")
     assert missing.value.status_code == 404 and "secret" not in str(missing.value.detail)

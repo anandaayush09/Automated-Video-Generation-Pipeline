@@ -122,3 +122,26 @@ def test_silence_at_the_end_is_trimmed(tmp_path):
 ])
 def test_frame_rate(average, nominal, expected):
     assert main.pick_frame_rate(average, nominal) == expected
+
+
+@needs_ffmpeg
+def test_a_failed_join_is_retried_and_only_what_was_joined_is_counted(tmp_path, monkeypatch):
+    source, avatar = tmp_path / "source.mp4", tmp_path / "avatar.mp4"
+    _make_clip(source, 640, 360, seconds=60)
+    _make_clip(avatar, 640, 360, seconds=3)
+    monkeypatch.setattr(main, "AVATAR_CACHE_DIR", str(tmp_path / "cache"))
+    composer = main.AvatarVideoComposer()
+    composer.temp_dir = str(tmp_path)
+    real, seen = composer._make_transition, []
+
+    def flaky(i, segment, dims):
+        seen.append(i)
+        if i == 1 or (i == 0 and seen.count(0) == 1):  # pair 0 fails once, pair 1 always
+            return None
+        return real(i, segment, dims)
+
+    monkeypatch.setattr(composer, "_make_transition", flaky)
+    composer.create_narrated_video(str(source), [_segment(5, 8, 0), _segment(40, 43, 1)],
+                                   _FakeAvatar(str(avatar)), str(tmp_path / "out.mp4"))
+    assert [s["avatar_description"] for s in composer.rendered] == ["intro 0"]
+    assert seen.count(0) == 2 and seen.count(1) == 2

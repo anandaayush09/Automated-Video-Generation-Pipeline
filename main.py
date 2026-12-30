@@ -19,8 +19,8 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import asdict
 
-import google.generativeai as genai
 import requests
 from dotenv import load_dotenv
 from faster_whisper import BatchedInferencePipeline, WhisperModel
@@ -32,8 +32,11 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
+import analyze
+import llm
 import security
 import transcripts
+from analyze import MIN_CLIP_SECONDS
 
 # Configure root logger once
 logging.basicConfig(
@@ -43,11 +46,6 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 load_dotenv()
-
-# Configure Gemini
-genai.configure(api_key=os.getenv("GOOGLE_GEMINI_API_KEY"))
-# Model ids get retired by Google; keep it overridable without a code change.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 # Speed / behaviour knobs (all optional; see .env.example)
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
@@ -122,6 +120,8 @@ def drive_api():
 
 def check_settings() -> None:
     """Stop early on settings that cannot work or are not safe."""
+    if llm.provider() not in llm.PROVIDERS:
+        raise RuntimeError(f"LLM_PROVIDER={llm.provider()!r}: use 'gemini' or 'mock'.")
     if TRANSCRIPT_STORE not in ("local", "sheets"):
         raise RuntimeError(f"TRANSCRIPT_STORE={TRANSCRIPT_STORE!r}: use 'local' or 'sheets'.")
     if TRANSCRIPT_STORE == "sheets" and not SHARE_WITH_EMAIL:
@@ -175,43 +175,6 @@ def timed(stage: str):
 
 
 # --- Helper functions ---
-def gemini_generate(prompt: str, generation_config=None):
-    """One Gemini call that fails fast: 90 s timeout and no silent SDK retries (those hid 429 quota
-    errors for minutes). One manual retry after 5 s for transient 503/504 only."""
-    model = genai.GenerativeModel(GEMINI_MODEL)
-    for attempt in (1, 2):
-        try:
-            return model.generate_content(prompt, generation_config=generation_config,
-                                          request_options={"timeout": 90, "retry": None})
-        except Exception as e:
-            transient = any(code in str(e) for code in ("503", "504", "Deadline"))
-            if attempt == 1 and transient:
-                logger.warning(f"Gemini transient error, retrying once: {e}")
-                time.sleep(5)
-                continue
-            raise
-
-
-def call_gemini(prompt: str) -> str:
-    try:
-        with timed("gemini_call"):
-            return gemini_generate(prompt).text.strip()
-    except Exception as e:
-        logger.error(f"Gemini API call failed: {e}")
-        if "429" in str(e) or "quota" in str(e).lower():
-            raise HTTPException(status_code=503, detail="Gemini quota exhausted; retry later or set GEMINI_MODEL to another model.")
-        raise HTTPException(status_code=500, detail="AI model call failed.")
-
-
-def refine_in_chunks(header: str, lines: list, chunk_size: int = None) -> list:
-    """Refine long transcripts in chunks so Gemini never has to echo 1,000+ lines in a single reply
-    (a truncated reply leaves empty 'Refined' cells, and those segments are skipped later)."""
-    chunk_size = chunk_size or REFINE_CHUNK_LINES
-    refined = []
-    for i in range(0, len(lines), chunk_size):
-        refined += call_gemini(header + "\n".join(lines[i:i + chunk_size]) + "\n").splitlines()
-    return refined
-
 def run_media(cmd: list, check: bool = True) -> subprocess.CompletedProcess:
     """Run ffmpeg or ffprobe with a time limit, so one damaged file cannot hang the service."""
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
@@ -260,199 +223,6 @@ def transcribe_audio(audio_path: str) -> list:
         segments_generator, _ = model.transcribe(audio_path, no_speech_threshold=2.0, language="en")
     return [{"start": seg.start, "end": seg.end, "text": seg.text} for seg in segments_generator]
 
-
-# --- AI-driven segment analysis ---
-
-_STR, _INT = {"type": "string"}, {"type": "integer"}
-SEGMENT_FIELDS = {
-    "segment_index": _INT, "importance_score": _INT, "avatar_script": _STR, "estimated_duration": _INT,
-    "script_complexity": {"type": "string", "enum": ["simple", "moderate", "complex", "comprehensive"]},
-    "content_depth": {"type": "string", "enum": ["surface", "moderate", "deep", "comprehensive"]},
-    "topic_summary": _STR, "why_important": _STR, "educational_value": _STR,
-}
-# Structured-output schema for Gemini's segment picks. Every field is listed under "required": in a
-# Gemini schema fields are optional otherwise, and a live test returned items with only 3 of the 9 fields
-# (no narration script), so every analysis fell back to the rule-based plan.
-SEGMENT_SCHEMA = {"type": "array",
-                  "items": {"type": "object", "properties": SEGMENT_FIELDS, "required": list(SEGMENT_FIELDS)}}
-SEGMENT_KEYS = frozenset(SEGMENT_FIELDS)
-MIN_CLIP_SECONDS = 10.0  # shortest clip cut from the original (matches the composer)
-
-
-def _clip_window(item: dict, min_clip: float) -> tuple:
-    """Time range the composer will actually cut: short segments are padded evenly to min_clip."""
-    start, end = item['start_time'], item['end_time']
-    if end - start < min_clip:
-        pad = (min_clip - (end - start)) / 2
-        start, end = max(0.0, start - pad), end + pad
-    return start, end
-
-
-def select_segments(items: list, limit: int = 6, min_clip: float = MIN_CLIP_SECONDS) -> list:
-    """Top `limit` segments by importance whose clips do not overlap, returned in timeline order
-    (the final video should follow the story of the original, not the importance ranking)."""
-    chosen, windows = [], []
-    for item in sorted(items, key=lambda x: -x['importance_score']):
-        lo, hi = _clip_window(item, min_clip)
-        if any(lo < w_hi and w_lo < hi for w_lo, w_hi in windows):
-            continue
-        chosen.append(item)
-        windows.append((lo, hi))
-        if len(chosen) == limit:
-            break
-    return sorted(chosen, key=lambda x: x['start_time'])
-
-
-class SegmentAnalyzer:
-
-    def _sanitize_gemini_json(self, text: str) -> str:
-        """Keep only the outermost [...] of Gemini's reply (it may add prose or ``` fences)."""
-        text = text.replace("\u201c", '"').replace("\u201d", '"')
-        start, end = text.find("["), text.rfind("]")
-        return text[start:end + 1] if start != -1 and end > start else text.strip()
-
-    def analyze_segments_for_avatar_commentary(self, segments: list, query: str = "Identify key topics") -> list:
-        """Analyze segments and create avatar commentary scripts with AI-determined optimal length"""
-
-        full_transcript = "\n".join([
-            f"Segment {i}: {seg['text']} (Duration: {seg['end']-seg['start']:.1f}s)"
-            for i, seg in enumerate(segments)
-        ])
-
-        prompt = f"""
-        You are a friendly human presenter watching a video with the audience.
-        Narrate each chosen segment in a natural, conversational way as if reacting to what you see on screen.
-
-        Presenter brief from the user (use it to decide which segments matter):
-        {query}
-
-        Rules for narration:
-        - Speak as if you are reacting to what the viewer is seeing in the footage.
-        - Use conversational language and contractions (you're, it's, we'll, etc.).
-        - Include extra background details, relevant facts, or quick examples to enrich the explanation.
-        - If possible, add a short personal anecdote or analogy that makes the concept more relatable.
-        - Keep the flow natural but aim for a fuller, richer narration — target 1.5–2× the length of a basic explanation.
-        - Vary pacing and sentence length, include natural pauses (...), and occasional light commentary.
-        - Reference the visuals directly ("Notice how...", "Right here you can see...").
-        - Avoid repeating the exact words from the original segment.
-
-        IMPORTANT: You must return ONLY a valid JSON array.
-        Each object in the array must strictly have these keys:
-        - segment_index (integer)
-        - importance_score (1–10 integer)
-        - avatar_script (string)
-        - estimated_duration (integer seconds)
-        - script_complexity ("simple"|"moderate"|"complex"|"comprehensive")
-        - content_depth ("surface"|"moderate"|"deep"|"comprehensive")
-        - topic_summary (string)
-        - why_important (string)
-        - educational_value (string)
-
-        Keep topic_summary, why_important and educational_value to one short sentence each.
-
-        All string values must be JSON-safe: escape internal quotes (\") and remove unescaped newlines.
-
-        Transcript:
-        {full_transcript}
-        """
-
-        try:
-            try:
-                response = gemini_generate(prompt, generation_config={
-                    "response_mime_type": "application/json", "response_schema": SEGMENT_SCHEMA})
-            except Exception as e:
-                if type(e).__name__ != "InvalidArgument":
-                    raise  # quota, outage, bad key: the fallback below handles it
-                logger.warning(f"Structured output rejected ({e}); retrying with a plain prompt")
-                response = gemini_generate(prompt)
-            analysis_text = response.text.strip()
-
-            # Sanitize before parsing
-            clean_text = self._sanitize_gemini_json(analysis_text)
-
-            try:
-                # Use the relaxed parser to handle newlines within string values
-                analysis = json.loads(clean_text, strict=False) 
-            except json.JSONDecodeError as e:
-                # This block will now only catch more severe, unrecoverable JSON errors
-                logger.error(f"[SANITIZER] JSON parsing failed even after cleaning: {e}")
-                # For debugging, it's helpful to see what caused the failure
-                logger.debug(f"--- FAILED JSON TEXT ---\n{clean_text}\n-------------------------")
-                return self._create_enhanced_fallback(segments)
-
-            if not isinstance(analysis, list):
-                raise ValueError("Gemini reply was not a JSON array")
-            enhanced_analysis = []
-            for item in analysis:
-                if (isinstance(item, dict) and SEGMENT_KEYS.issubset(item)
-                        and isinstance(item['segment_index'], int)
-                        and 0 <= item['segment_index'] < len(segments)):
-                    segment = segments[item['segment_index']]
-                    enhanced_item = {
-                        **item,
-                        'avatar_description': item['avatar_script'],
-                        'start_time': segment['start'],
-                        'end_time': segment['end'],
-                        'original_text': segment['text'],
-                        'dynamic_length': True,
-                        'ai_optimized': True
-                    }
-                    enhanced_analysis.append(enhanced_item)
-
-            logger.info(f"[ANALYZER] Selected {len(enhanced_analysis)} segments with AI-determined lengths")
-            for item in enhanced_analysis:
-                logger.info(f"  - Segment {item['segment_index']}: {item['estimated_duration']}s ({item['script_complexity']} complexity)")
-
-            if not enhanced_analysis:
-                logger.warning("[ANALYZER] No usable segments in Gemini reply; using fallback")
-                return self._create_enhanced_fallback(segments)
-            return select_segments(enhanced_analysis)
-
-        except Exception as e:
-            logger.error(f"Enhanced segment analysis failed: {e}")
-            return self._create_enhanced_fallback(segments)
-
-    
-    def _create_enhanced_fallback(self, segments: list) -> list:
-        """Create enhanced fallback with varied script lengths based on content analysis"""
-        fallback = []
-        for i in range(0, len(segments), max(1, len(segments)//4)):
-            if i < len(segments):
-                # Analyze content length to determine script complexity
-                content_length = len(segments[i]['text'])
-                duration = segments[i]['end'] - segments[i]['start']
-                
-                if content_length > 200 or duration > 30:
-                    script_length = "comprehensive"
-                    estimated_duration = 60
-                    script = f"In this segment, we explore a crucial topic that builds on earlier insights. Here's what's coming up: {segments[i]['text'][:60]}..."
-                elif content_length > 100 or duration > 15:
-                    script_length = "moderate"
-                    estimated_duration = 30
-                    script = f"This part introduces key ideas that will shape your understanding. Here's what to expect: {segments[i]['text'][:60]}..."
-                else:
-                    script_length = "simple"
-                    estimated_duration = 15
-                    script = f"Here's a short but important insight to pay attention to: {segments[i]['text'][:50]}..."
-
-                                
-                fallback.append({
-                    'segment_index': i,
-                    'importance_score': 6,
-                    'avatar_description': script,
-                    'estimated_duration': estimated_duration,
-                    'script_complexity': script_length,
-                    'content_depth': script_length,
-                    'topic_summary': segments[i]['text'][:50],
-                    'why_important': f'Fallback selection with {script_length} complexity based on content analysis',
-                    'educational_value': f'Provides {script_length} introduction to enhance comprehension',
-                    'start_time': segments[i]['start'],
-                    'end_time': segments[i]['end'],
-                    'original_text': segments[i]['text'],
-                    'dynamic_length': True,
-                    'ai_optimized': False
-                })
-        return fallback[:5]  # Max 5 segments for fallback
 
 # --- ENHANCED: HeyGen Integration with Dynamic Script Handling ---
 class HeyGenAvatarGenerator:
@@ -744,8 +514,7 @@ class AvatarVideoComposer:
                 shutil.copyfile(cached, avatar_path)
                 logger.info(f"[COMPOSER] Avatar {i+1}: cache hit, no HeyGen render needed")
             else:
-                logger.info(f"[COMPOSER] Generating avatar {i+1}: {segment_data['script_complexity']} complexity, "
-                            f"~{segment_data['estimated_duration']}s")
+                logger.info(f"[COMPOSER] Generating avatar {i+1}: ~{segment_data['estimated_duration']}s")
                 with timed("avatar_segment"):
                     handle = avatar_generator.submit(script, avatar_id=avatar_id, voice_id=voice_id,
                                                      estimated_duration=segment_data.get('estimated_duration'))
@@ -757,7 +526,7 @@ class AvatarVideoComposer:
                         f"{segment_data.get('estimated_duration', 0)}s estimated")
             return {'path': avatar_path, 'duration': actual_duration,
                     'estimated_duration': segment_data.get('estimated_duration', 0),
-                    'complexity': segment_data['script_complexity'], 'segment_data': segment_data}
+                    'segment_data': segment_data}
         except Exception as e:
             logger.error(f"Failed to generate avatar video {i}: {e}")
             return None
@@ -884,6 +653,10 @@ class AvatarVideoComposer:
         with ThreadPoolExecutor(max_workers=CUT_WORKERS) as pool:
             futures = [pool.submit(self._make_transition, i, seg, dims) for i, seg in enumerate(video_segments)]
             processed_segments = [f.result() for f in futures]
+        # Running several encodes at once can exhaust memory: try each failed pair again on its own.
+        processed_segments = [p or self._make_transition(i, seg, dims)
+                              for i, (seg, p) in enumerate(zip(video_segments, processed_segments))]
+        self.rendered = [s['avatar_video']['segment_data'] for s, p in zip(video_segments, processed_segments) if p]
         processed_segments = [p for p in processed_segments if p]
         if not processed_segments:
             raise Exception("No segments processed successfully")
@@ -1016,24 +789,11 @@ def process_video(file: UploadFile = File(...)):
         
         logger.info(f" Transcription complete with {len(segments)} segments.")
         
-        # --- Prepare prompt for Gemini refinement ---
-        prompt = """
-        You are given a list of transcript segments transcribed by a whisper model, each prefixed by its timestamp.
-        Your task is to refine each segment individually with these strict rules:
-        
-        1. Preserve the exact number of segments. Do not delete, merge, or split any segments.
-        2. Minimal changes only: Remove only filler words ("So", "okay", "ok", "um," "uh," "like," "you know"). Correct obvious spelling mistakes or minor grammar errors.
-        3. Maintain timestamps: Output exactly one line per input segment. Each line must begin with the original timestamp, a space, then the refined text.
-        4. If a segment is empty or contains only a filler word, return it as is but without the filler word if possible.
-        
-        Now refine the following segments:\n
-        """
-        
         rows = [list(transcripts.HEADER)]
 
         current_t = 0
         segment_id_counter = 0
-        prompt_lines = []  # transcript lines sent to Gemini, in chunks
+        spoken = []  # row numbers that have words to clean up
         
         for seg in segments:
             if seg["start"] - current_t > 0.2:
@@ -1042,10 +802,9 @@ def process_video(file: UploadFile = File(...)):
                     "", "", 0, seg["start"] - current_t, seg["start"] - current_t,
                     "SILENCE", "yes", "", "", ""
                 ])
-                prompt_lines.append(f"{current_t}")
                 segment_id_counter += 1
             
-            prompt_lines.append(f"{seg['start']} {seg['text'].strip()}")
+            spoken.append(len(rows))
             rows.append([
                 segment_id_counter, seg["start"], seg["end"], "", "", seg["text"].strip(),
                 "", 0, "", seg["end"] - seg["start"], "", "yes", "", "", ""
@@ -1060,31 +819,19 @@ def process_video(file: UploadFile = File(...)):
                 "SILENCE", "yes", "", "", ""
             ])
         
-        logger.info(f" Prompt & rows constructed")
-        
-        # --- Call Gemini ---
-        with timed("refine_gemini"):
-            refined_lines = refine_in_chunks(prompt, prompt_lines)
-        logger.info(f" Gemini responded with {len(refined_lines)} lines")
-        
-        refined_map = {}
-        for line in refined_lines:
-            try:
-                timestamp_str, text = line.split(' ', 1)
-                refined_map[float(timestamp_str)] = text
-            except ValueError:
-                continue
-        
-        for i in range(1, len(rows)):
-            start_time = rows[i][1]
-            if isinstance(start_time, (int, float)) and start_time in refined_map:
-                # Only update the 'Refined' column (index 6)
-                rows[i][6] = refined_map[start_time]
-
+        # --- Clean up the text ---
+        usage = llm.Usage()
+        with timed("refine_llm"):
+            refined, kept_original = analyze.refine([rows[i][5] for i in spoken], usage, REFINE_CHUNK_LINES)
+        for i, line in zip(spoken, refined):
+            rows[i][6] = line  # the 'Refined' column
+        if kept_original:
+            logger.warning(f" {kept_original} of {len(spoken)} lines kept their original text")
 
         # --- Store the transcript ---
         _t_store = time.perf_counter()
-        result = {"message": "Video processed successfully", "segments_count": len(segments)}
+        result = {"message": "Video processed successfully", "segments_count": len(segments),
+                  "lines_kept_original": kept_original, "llm": asdict(usage)}
         if TRANSCRIPT_STORE == "sheets":
             transcript_id = transcripts.create_sheet(sheets_api(), drive_api(), filename, rows, SHARE_WITH_EMAIL)
             result["spreadsheetId"] = transcript_id
@@ -1102,6 +849,8 @@ def process_video(file: UploadFile = File(...)):
 
     except HTTPException:
         raise
+    except llm.LLMError as e:
+        raise llm_failure(e)
     except subprocess.TimeoutExpired:
         logger.exception("A video processing step timed out")
         raise HTTPException(status_code=500, detail="A video processing step took too long (MEDIA_TIMEOUT_SECONDS).")
@@ -1113,6 +862,11 @@ def process_video(file: UploadFile = File(...)):
         for path in leftovers:
             if os.path.exists(path):
                 os.remove(path)
+
+
+def llm_failure(e: Exception) -> HTTPException:
+    """503 when the quota is used up, 502 for any other failure of the model."""
+    return HTTPException(status_code=503 if isinstance(e, llm.QuotaExhausted) else 502, detail=str(e))
 
 
 def load_transcript(transcript_id: str):
@@ -1163,19 +917,16 @@ def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, p
     if not segments:
         raise HTTPException(status_code=400, detail="No valid segments found")
 
-    # 2. Analyze segments for AI-driven dynamic avatar commentary
+    # 2. Ask the model which segments to introduce, and how
     progress("analyzing")
-    with timed("analyze_gemini"):
-        analyzed_segments = SegmentAnalyzer().analyze_segments_for_avatar_commentary(segments, query)
-    if not analyzed_segments:
-        raise HTTPException(status_code=400, detail="No segments selected for commentary")
-
-    total_intro_time = 0
+    usage = llm.Usage()
+    try:
+        with timed("analyze_llm"):
+            analyzed_segments = analyze.pick_segments(segments, query, usage)
+    except (llm.LLMError, analyze.UnusableReply) as e:
+        raise llm_failure(e)
     for i, seg in enumerate(analyzed_segments):
-        duration = seg.get('estimated_duration', 0)
-        total_intro_time += duration
-        logger.info(f"  {i+1}. {seg['script_complexity']} ({duration}s): {seg['topic_summary']}")
-    logger.info(f"[DYNAMIC-STYLE] Total estimated introduction time: {total_intro_time}s")
+        logger.info(f"  {i+1}. {seg['estimated_duration']}s: {seg['topic_summary']}")
 
     # 3. Find the original video by the name we recorded at upload time
     filename = os.path.basename(record["video"])
@@ -1189,7 +940,8 @@ def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, p
     output_path = f"{output_dir}/ai_dynamic_{filename}"
 
     # 5. Generate the narrated video
-    final_video_path = AvatarVideoComposer().create_narrated_video(
+    composer = AvatarVideoComposer()
+    final_video_path = composer.create_narrated_video(
         original_video=original_video_path,
         analyzed_segments=analyzed_segments,
         avatar_generator=make_avatar_generator(),
@@ -1202,26 +954,27 @@ def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, p
     record_timing("create_video_total", _t_create)
     t1 = time.time()
     logger.info(f"[DYNAMIC-STYLE] Complete! Total time: {t1-t0:.2f}s")
+    used = composer.rendered  # what is really in the video, which can be fewer than were planned
     return {
         "message": "Narrated video created successfully!",
         "final_video_path": final_video_path,
-        "segments_used": len(analyzed_segments),
-        "total_intro_time_estimated": total_intro_time,
+        "segments_used": len(used),
+        "segments_failed": len(analyzed_segments) - len(used),
+        "total_intro_time_estimated": sum(seg['estimated_duration'] for seg in used),
         "processing_time_seconds": round(t1 - t0, 2),
+        "llm": asdict(usage),
         "ai_analysis": [
             {
                 "segment": i + 1,
                 "topic": seg['topic_summary'],
-                "complexity": seg['script_complexity'],
                 "estimated_duration": seg['estimated_duration'],
                 "importance_score": seg['importance_score'],
-                "educational_value": seg['educational_value'],
                 "script_preview": seg['avatar_description'][:150] + "..." if len(seg['avatar_description']) > 150 else seg['avatar_description'],
                 "start_time": seg['start_time'],
                 "end_time": seg['end_time'],
                 "segment_duration": round(seg['end_time'] - seg['start_time'], 2)
             }
-            for i, seg in enumerate(analyzed_segments)
+            for i, seg in enumerate(used)
         ]
     }
 

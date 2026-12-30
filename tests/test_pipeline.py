@@ -223,3 +223,13 @@ def test_real_system_voice_writes_a_wav(tmp_path):
     wav = tmp_path / "voice.wav"
     main.synthesize_speech("This is a short test of the narrator voice.", str(wav))
     assert wav.stat().st_size > 1000
+
+
+@needs_ffmpeg
+def test_whisper_can_read_audio_with_the_locked_libraries(tmp_path):
+    """The speech model is not run in tests, so a library that could not decode audio went unnoticed."""
+    from faster_whisper.audio import decode_audio
+    wav = tmp_path / "tone.wav"
+    subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=duration=2", "-ar", "16000", "-ac", "1", str(wav)],
+                   check=True, capture_output=True)
+    assert len(decode_audio(str(wav))) == 32000

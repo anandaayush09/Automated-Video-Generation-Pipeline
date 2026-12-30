@@ -1,0 +1,86 @@
+[
+  {
+    "id": "248_SpaceGardening",
+    "title": "ScienceCasts: Space Gardening",
+    "split": "dev",
+    "bytes": 11980880,
+    "url": "https://images-assets.nasa.gov/video/248_SpaceGardening/248_SpaceGardening~mobile.mp4"
+  },
+  {
+    "id": "301_BlackHoles",
+    "title": "NASA ScienceCasts: Shedding Light on Black Holes",
+    "split": "dev",
+    "bytes": 10260976,
+    "url": "https://images-assets.nasa.gov/video/301_BlackHoles/301_BlackHoles~mobile.mp4"
+  },
+  {
+    "id": "302_EyeOnNeptune",
+    "title": "NASA ScienceCasts: Eye on Neptune",
+    "split": "dev",
+    "bytes": 8303300,
+    "url": "https://images-assets.nasa.gov/video/302_EyeOnNeptune/302_EyeOnNeptune~mobile.mp4"
+  },
+  {
+    "id": "305_EffectsOfTheSolarWind",
+    "title": "NASA ScienceCasts: Effects of the Solar Wind",
+    "split": "dev",
+    "bytes": 9426968,
+    "url": "https://images-assets.nasa.gov/video/305_EffectsOfTheSolarWind/305_EffectsOfTheSolarWind~mobile.mp4"
+  },
+  {
+    "id": "308_ISS-EyeOnEarth",
+    "title": "NASA ScienceCasts: Keeping an Eye on Earth",
+    "split": "dev",
+    "bytes": 9934520,
+    "url": "https://images-assets.nasa.gov/video/308_ISS-EyeOnEarth/308_ISS-EyeOnEarth~mobile.mp4"
+  },
+  {
+    "id": "311_ScienceCasts-observing-lightning-ISS",
+    "title": "NASA ScienceCasts: Observing Lightning from the International Space Station",
+    "split": "dev",
+    "bytes": 11657577,
+    "url": "https://images-assets.nasa.gov/video/311_ScienceCasts-observing-lightning-ISS/311_ScienceCasts-observing-lightning-ISS~mobile.mp4"
+  },
+  {
+    "id": "317_VisionChangesInSpace",
+    "title": "NASA ScienceCasts: Vision Changes in Space",
+    "split": "dev",
+    "bytes": 10601568,
+    "url": "https://images-assets.nasa.gov/video/317_VisionChangesInSpace/317_VisionChangesInSpace~mobile.mp4"
+  },
+  {
+    "id": "314_ISS_Teeming-Life-on-the-ISS",
+    "title": "NASA ScienceCasts: Teeming Life on the ISS",
+    "split": "dev",
+    "bytes": 12360617,
+    "url": "https://images-assets.nasa.gov/video/314_ISS_Teeming-Life-on-the-ISS/314_ISS_Teeming-Life-on-the-ISS~mobile.mp4"
+  },
+  {
+    "id": "293_ISS-Nutrition",
+    "title": "NASA ScienceCasts: A Successful Mission Starts With Nutrition",
+    "split": "test",
+    "bytes": 9922710,
+    "url": "https://images-assets.nasa.gov/video/293_ISS-Nutrition/293_ISS-Nutrition~mobile.mp4"
+  },
+  {
+    "id": "296_GEDI",
+    "title": "NASA ScienceCasts: Shining Laser Light on Earth's Forests",
+    "split": "test",
+    "bytes": 9352045,
+    "url": "https://images-assets.nasa.gov/video/296_GEDI/296_GEDI~mobile.mp4"
+  },
+  {
+    "id": "299_ImpactsOfSL9",
+    "title": "NASA ScienceCasts: The Lasting Impacts of Comet Shoemaker-Levy 9",
+    "split": "test",
+    "bytes": 10317163,
+    "url": "https://images-assets.nasa.gov/video/299_ImpactsOfSL9/299_ImpactsOfSL9~mobile.mp4"
+  },
+  {
+    "id": "252_HECosmicRays",
+    "title": "ScienceCasts: The Mystery of High-Energy Cosmic Rays",
+    "split": "test",
+    "bytes": 9550360,
+    "url": "https://images-assets.nasa.gov/video/252_HECosmicRays/252_HECosmicRays~mobile.mp4"
+  }
+]

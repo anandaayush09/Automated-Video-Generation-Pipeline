@@ -23,12 +23,16 @@ import google.generativeai as genai
 import requests
 from dotenv import load_dotenv
 from faster_whisper import BatchedInferencePipeline, WhisperModel
-from fastapi import FastAPI, UploadFile, File, HTTPException, Body
+from fastapi import FastAPI, UploadFile, File, HTTPException, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+
+import security
+import transcripts
 
 # Configure root logger once
 logging.basicConfig(
@@ -53,8 +57,19 @@ WHISPER_BATCH_SIZE = int(os.getenv("WHISPER_BATCH_SIZE", "1"))  # audio chunks d
 AVATAR_CONCURRENCY = int(os.getenv("AVATAR_CONCURRENCY", os.getenv("HEYGEN_CONCURRENCY", "3")))  # renders in flight at once
 CUT_WORKERS = int(os.getenv("CUT_WORKERS", max(1, min(4, (os.cpu_count() or 4) // 2))))
 REFINE_CHUNK_LINES = int(os.getenv("REFINE_CHUNK_LINES", "300"))
-SHARE_WITH_EMAIL = os.getenv("SHARE_WITH_EMAIL")  # optional: gets writer access to each transcript sheet
-AVATAR_CACHE_DIR = "./Data/avatar_cache"
+SHARE_WITH_EMAIL = os.getenv("SHARE_WITH_EMAIL")  # with sheets: the one address each sheet is shared with
+DATA_DIR = os.getenv("DATA_DIR", "./Data")
+AVATAR_CACHE_DIR = os.path.join(DATA_DIR, "avatar_cache")
+TRANSCRIPT_STORE = os.getenv("TRANSCRIPT_STORE", "local").lower()  # "local" CSV files, or "sheets"
+
+# Who may call the API and what it accepts
+HOST = os.getenv("HOST", "127.0.0.1")
+PORT = int(os.getenv("PORT", "8000"))
+API_KEY = os.getenv("API_KEY", "")
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_HOSTS = [h.strip().lower() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()]
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "500"))
+MAX_VIDEO_MINUTES = float(os.getenv("MAX_VIDEO_MINUTES", "60"))
 
 # Who produces the narrator clip: "local" = free offline text-to-speech voice-over on a still image
 # (default, no account needed); "heygen" = paid talking-avatar API (needs HEYGEN_API_KEY and credits).
@@ -70,10 +85,18 @@ HEYGEN_STATUS_URL = "https://api.heygen.com/v1/video_status.get"
 DEFAULT_AVATAR_ID = os.getenv("HEYGEN_AVATAR_ID", "Abigail_expressive_2024112501")
 DEFAULT_VOICE_ID = os.getenv("HEYGEN_VOICE_ID", "73c0b6a2e29d4d38aca41454bf58c955")
 
-# Google Sheets/Drive clients are created on first use, so importing this module
-# (tests, bench.py) needs no credentials. __main__ calls google_services() to fail fast.
-@functools.lru_cache(maxsize=1)
+# Google Sheets/Drive clients are only needed with TRANSCRIPT_STORE=sheets and are created on first use.
+# One pair per thread: the HTTP client underneath is not safe to share between threads.
+_google = threading.local()
+
+
 def google_services():
+    if not hasattr(_google, "services"):
+        _google.services = _build_google_services()
+    return _google.services
+
+
+def _build_google_services():
     key_path = os.getenv("GOOGLE_SA_KEY_PATH")
     if not key_path or not os.path.isfile(key_path):
         raise FileNotFoundError("Google Service Account key file not found or path is not set correctly.")
@@ -94,16 +117,35 @@ def drive_api():
     return google_services()[1]
 
 
-app = FastAPI()
-origins = ["*"]
+def check_settings() -> None:
+    """Stop early on settings that cannot work or are not safe."""
+    if TRANSCRIPT_STORE not in ("local", "sheets"):
+        raise RuntimeError(f"TRANSCRIPT_STORE={TRANSCRIPT_STORE!r}: use 'local' or 'sheets'.")
+    if TRANSCRIPT_STORE == "sheets" and not SHARE_WITH_EMAIL:
+        raise RuntimeError("TRANSCRIPT_STORE=sheets needs SHARE_WITH_EMAIL, or nobody can open the sheet.")
+    if not security.is_local(HOST) and not API_KEY:
+        raise RuntimeError(f"HOST={HOST} is reachable from the network: set API_KEY first.")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+app = FastAPI(title="Video narration")
+
+
+@app.middleware("http")
+async def guard_requests(request: Request, call_next):
+    refused = security.refusal(request.url.path, request.headers, request.client.host if request.client else "",
+                               API_KEY, ALLOWED_ORIGINS, ALLOWED_HOSTS)
+    if refused:
+        return JSONResponse({"detail": refused[1]}, status_code=refused[0])
+    # Turn a huge upload away before reading it. The extra megabyte is room for the multipart wrapping.
+    declared = request.headers.get("content-length", "")
+    if request.url.path == "/process-video" and declared.isdigit() and int(declared) > (MAX_UPLOAD_MB + 1) * 1024 * 1024:
+        return JSONResponse({"detail": f"The video is larger than {MAX_UPLOAD_MB} MB (MAX_UPLOAD_MB)."}, status_code=413)
+    return await call_next(request)
+
+
+if ALLOWED_ORIGINS:  # no cross-origin access unless a site is listed
+    app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["GET", "POST"],
+                       allow_headers=["Content-Type", "X-API-Key"])
 
 # --- Stage timing ---
 # Every pipeline stage logs "[TIMING] stage=<name> seconds=<s>" and is appended to TIMINGS, so
@@ -660,7 +702,7 @@ def avatar_cache_path(script: str, avatar_id: str = None, voice_id: str = None) 
 
 class AvatarVideoComposer:
     def __init__(self):
-        self.temp_dir = "./Data/temp_compositions"
+        self.temp_dir = os.path.join(DATA_DIR, "temp_compositions")
         os.makedirs(self.temp_dir, exist_ok=True)
 
     def _make_avatar(self, i: int, segment_data: dict, avatar_generator, avatar_id, voice_id):
@@ -879,39 +921,66 @@ class AvatarVideoComposer:
 
 # --- ENHANCED API ENDPOINTS ---
 
+def data_path(*parts: str) -> str:
+    return os.path.join(DATA_DIR, *parts).replace("\\", "/")
+
+
+def save_upload(upload: UploadFile, destination: str) -> None:
+    """Copy the upload to disk in pieces (never the whole video in RAM) and stop at the size limit."""
+    limit = MAX_UPLOAD_MB * 1024 * 1024
+    written = 0
+    with open(destination, "wb") as f:
+        while chunk := upload.file.read(1024 * 1024):
+            written += len(chunk)
+            if written > limit:
+                raise HTTPException(status_code=413, detail=f"The video is larger than {MAX_UPLOAD_MB} MB (MAX_UPLOAD_MB).")
+            f.write(chunk)
+
+
+def checked_duration(video_path: str) -> float:
+    """The video's length in seconds, after checking it is a video this server will take on."""
+    if os.path.getsize(video_path) < 100000:
+        raise HTTPException(status_code=400, detail="Uploaded file too small or corrupted.")
+    try:
+        duration = get_video_duration(video_path)
+    except (subprocess.CalledProcessError, ValueError):
+        raise HTTPException(status_code=400, detail="The file is not a readable video.")
+    if duration > MAX_VIDEO_MINUTES * 60:
+        raise HTTPException(status_code=413, detail=f"The video is longer than {MAX_VIDEO_MINUTES:g} minutes (MAX_VIDEO_MINUTES).")
+    return duration
+
+
 @app.post("/process-video")
 def process_video(file: UploadFile = File(...)):
+    check_settings()
+    uploads_dir = data_path("Original_videos")
+    audio_dir = data_path("Extracted_Audio")
+    uid = str(uuid.uuid4())
+    # The client's file name is only used as a readable label: no folders, no odd characters, not too long.
+    base = (file.filename or "video").replace("\\", "/").rsplit("/", 1)[-1]
+    stem = re.sub(r'[^a-zA-Z0-9_.-]', '_', os.path.splitext(base)[0])[:60] or "video"
+    filename = f"{stem}_{uid}.mp4"
+    video_path = f"{uploads_dir}/{filename}"
+    audio_path = f"{audio_dir}/{stem}_{uid}.wav"
+    stored = False
     try:
         t0 = time.time()
         logger.info(f" Start upload @ {t0:.3f}")
         _t_total = time.perf_counter()
-        
-        uid = str(uuid.uuid4())
-        # Ensure filename is filesystem-safe
-        safe_filename = re.sub(r'[^a-zA-Z0-9_.-]', '_', file.filename)
-        filename = f"{os.path.splitext(safe_filename)[0]}_{uid}.mp4"
 
-        uploads_dir = "./Data/Original_videos"
-        audio_dir = "./Data/Extracted_Audio"
-        
         os.makedirs(uploads_dir, exist_ok=True)
         os.makedirs(audio_dir, exist_ok=True)
-        
-        video_path = os.path.join(uploads_dir, filename).replace("\\", "/")
-        audio_path = os.path.join(audio_dir, filename.replace('.mp4', '.wav')).replace("\\", "/")
-        
-        with open(video_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)  # stream; don't hold the video in RAM
-        
-        logger.info(f" Saved video Δ {time.time() - t0:.3f}s")
-        
-        if os.path.getsize(video_path) < 100000:
-            raise HTTPException(status_code=400, detail="Uploaded file too small or corrupted.")
-        
+        save_upload(file, video_path)
+        logger.info(f" Saved video in {time.time() - t0:.3f}s")
+        duration = checked_duration(video_path)
+
         with timed("extract_audio"):
-            extract_audio_with_ffmpeg(video_path, audio_path)
+            try:
+                extract_audio_with_ffmpeg(video_path, audio_path)
+            except subprocess.CalledProcessError:
+                raise HTTPException(status_code=400, detail="Could not read an audio track from the video.")
         logger.info(f" Audio extracted")
-        
+
         # --- Transcribe with Whisper ---
         with timed("transcribe"):
             segments = transcribe_audio(audio_path)
@@ -931,10 +1000,8 @@ def process_video(file: UploadFile = File(...)):
         Now refine the following segments:\n
         """
         
-        rows = [["SegmentID", "Start", "End", "New Start", "New End", "Original", "Refined",
-                "Pause at end(sec)", "Audio Length", "Video Length", "Flag", "Clone Voice",
-                "Video Speed flag", "Out of sync", "Additional comments"]]
-        
+        rows = [list(transcripts.HEADER)]
+
         current_t = 0
         segment_id_counter = 0
         prompt_lines = []  # transcript lines sent to Gemini, in chunks
@@ -957,7 +1024,6 @@ def process_video(file: UploadFile = File(...)):
             current_t = seg["end"]
             segment_id_counter += 1
         
-        duration = get_video_duration(video_path)
         if duration - current_t > 1:
             rows.append([
                 segment_id_counter, current_t, duration, current_t, duration,
@@ -986,68 +1052,58 @@ def process_video(file: UploadFile = File(...)):
                 # Only update the 'Refined' column (index 6)
                 rows[i][6] = refined_map[start_time]
 
-        
-        # --- Upload to Google Sheet ---
-        _t_sheet = time.perf_counter()
-        sheet_title = os.path.basename(video_path)
 
-        sheet = sheets_api().spreadsheets().create(
-            body={
-                'properties': {'title': sheet_title},
-                'sheets': [],
-            },
-            fields='spreadsheetId'
-        ).execute()
-        
+        # --- Store the transcript ---
+        _t_store = time.perf_counter()
+        result = {"message": "Video processed successfully", "segments_count": len(segments)}
+        if TRANSCRIPT_STORE == "sheets":
+            transcript_id = transcripts.create_sheet(sheets_api(), drive_api(), filename, rows, SHARE_WITH_EMAIL)
+            result["spreadsheetId"] = transcript_id
+            result["spreadsheet_url"] = f"https://docs.google.com/spreadsheets/d/{transcript_id}/edit"
+        else:
+            transcript_id = uid
+            result["transcript_path"] = os.path.abspath(transcripts.write_csv(data_path("transcripts"), uid, rows))
+        transcripts.save_record(data_path("transcripts"), transcript_id, TRANSCRIPT_STORE, filename)
+        result["transcript_id"] = transcript_id
+        record_timing("store_transcript", _t_store)
 
-        sheet_id = sheet['spreadsheetId']
-        
-        drive_api().permissions().create(
-            fileId=sheet_id, body={'type': 'anyone', 'role': 'reader'}
-        ).execute()
-        if SHARE_WITH_EMAIL:  # keeps the human review step possible although the public link is read-only
-            drive_api().permissions().create(
-                fileId=sheet_id, sendNotificationEmail=False,
-                body={'type': 'user', 'role': 'writer', 'emailAddress': SHARE_WITH_EMAIL}
-            ).execute()
-        
-        sheets_api().spreadsheets().values().update(
-            spreadsheetId=sheet_id, range='A1',
-            valueInputOption='RAW', body={'values': rows}
-        ).execute()
-        
-        logger.info(f" Sheet created and populated")
-        record_timing("sheet_upload", _t_sheet)
-        os.remove(audio_path)
-        
         record_timing("process_video_total", _t_total)
-        return JSONResponse({
-            "message": "Video processed successfully",
-            "spreadsheetId": sheet_id,
-            "spreadsheet_url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit",
-            "segments_count": len(segments)
-        })
-        
+        stored = True
+        return JSONResponse(result)
+
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("Error in process_video endpoint")
         raise HTTPException(status_code=500, detail="Internal server error during video processing.")
+    finally:
+        leftovers = [audio_path] if stored else [audio_path, video_path]  # a failed upload leaves nothing behind
+        for path in leftovers:
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def load_transcript(transcript_id: str):
+    """(record, data rows) for one transcript id."""
+    record = transcripts.load_record(data_path("transcripts"), transcript_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Unknown transcript id")
+    try:
+        if record["store"] == "sheets":
+            return record, transcripts.read_sheet(sheets_api(), transcript_id)
+        return record, transcripts.read_csv(data_path("transcripts"), transcript_id)
+    except (HttpError, OSError) as e:
+        logger.error(f"Failed to read transcript {transcript_id}: {e}")
+        raise HTTPException(status_code=502, detail="Could not read the transcript.")
+
 
 @app.get("/fetch-segments")
-def fetch_segments(sheetId: str):
-    try:
-        resp = sheets_api().spreadsheets().values().get(
-            spreadsheetId=sheetId, range='A2:G'
-        ).execute()
-        values = resp.get('values', [])
-        segments = [
-            {'id': row[0], 'start': row[1], 'end': row[2], 'original': row[5], 'refined': row[6]}
-            for row in values if len(row) > 6
-        ]
-        return JSONResponse({"segments": segments})
-    except HttpError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+def fetch_segments(transcript_id: str = None, sheetId: str = None):
+    _, values = load_transcript(transcript_id or sheetId)
+    return JSONResponse({"segments": [
+        {'id': row[0], 'start': row[1], 'end': row[2], 'original': row[5], 'refined': row[6]}
+        for row in values if len(row) > 6
+    ]})
 
 
 def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, progress=None) -> dict:
@@ -1055,34 +1111,25 @@ def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, p
     progress = progress or (lambda stage: None)
     t0 = time.time()
     _t_create = time.perf_counter()
-    logger.info(f"[DYNAMIC-STYLE] Starting video creation for sheet: {sheet_id}")
+    logger.info(f"[DYNAMIC-STYLE] Starting video creation for transcript: {sheet_id}")
 
-    # 1. Fetch transcript data from Google Sheets
+    # 1. Read the transcript
     progress("reading_transcript")
-    try:
-        with timed("fetch_sheet"):
-            spreadsheet = sheets_api().spreadsheets().get(spreadsheetId=sheet_id).execute()
-            filename = spreadsheet['properties']['title']
-            resp = sheets_api().spreadsheets().values().get(spreadsheetId=sheet_id, range='A2:G').execute()
-        values = resp.get('values', [])
-        if not values:
-            raise HTTPException(status_code=404, detail="No transcript data found")
+    with timed("fetch_transcript"):
+        record, values = load_transcript(sheet_id)
+    if not values:
+        raise HTTPException(status_code=404, detail="No transcript data found")
 
-        # Extract segments with refined text
-        segments = []
-        for row in values:
-            if len(row) > 6 and row[6].strip():
-                try:
-                    segments.append({'start': float(row[1]), 'end': float(row[2]), 'text': row[6].strip()})
-                except (ValueError, IndexError):
-                    continue
-        if not segments:
-            raise HTTPException(status_code=400, detail="No valid segments found")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to fetch transcript data: {e}")
-        raise HTTPException(status_code=500, detail="Failed to fetch transcript data")
+    # Extract segments with refined text
+    segments = []
+    for row in values:
+        if len(row) > 6 and row[6].strip():
+            try:
+                segments.append({'start': float(row[1]), 'end': float(row[2]), 'text': row[6].strip()})
+            except (ValueError, IndexError):
+                continue
+    if not segments:
+        raise HTTPException(status_code=400, detail="No valid segments found")
 
     # 2. Analyze segments for AI-driven dynamic avatar commentary
     progress("analyzing")
@@ -1098,15 +1145,16 @@ def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, p
         logger.info(f"  {i+1}. {seg['script_complexity']} ({duration}s): {seg['topic_summary']}")
     logger.info(f"[DYNAMIC-STYLE] Total estimated introduction time: {total_intro_time}s")
 
-    # 3. Find the original video (the sheet title is its filename)
-    original_video_path = os.path.join("./Data/Original_videos", filename).replace("\\", "/")
-    if not os.path.exists(original_video_path):
-        raise HTTPException(status_code=404, detail=f"Original video file not found: {original_video_path}")
+    # 3. Find the original video by the name we recorded at upload time
+    filename = os.path.basename(record["video"])
+    original_video_path = data_path("Original_videos", filename)
+    if not os.path.isfile(original_video_path):
+        raise HTTPException(status_code=404, detail="The uploaded video for this transcript is no longer there.")
 
     # 4. Output path
-    output_dir = "./Data/Final_videos"
+    output_dir = data_path("Final_videos")
     os.makedirs(output_dir, exist_ok=True)
-    output_path = os.path.join(output_dir, f"ai_dynamic_{os.path.basename(filename)}").replace("\\", "/")
+    output_path = f"{output_dir}/ai_dynamic_{filename}"
 
     # 5. Generate the narrated video
     final_video_path = AvatarVideoComposer().create_narrated_video(
@@ -1178,16 +1226,17 @@ def _run_job(job_id: str, sheet_id: str, query: str, avatar_id: str, voice_id: s
         _set_job(job_id, finished_at=time.time(), timings=list(TIMINGS[mark:]))
 
 
+class CreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    transcript_id: str = Field(validation_alias=AliasChoices("transcript_id", "sheetId"),
+                               pattern=transcripts.ID_PATTERN)
+    query: str = Field("Analyze and create comprehensive introductions for key segments", max_length=2000)
+    avatar_id: str = Field(DEFAULT_AVATAR_ID, max_length=100)
+    voice_id: str = Field(DEFAULT_VOICE_ID, max_length=100)
+
+
 @app.post("/create-narrated-video")
-def create_narrated_video(
-    sheetId: str = Body(..., embed=True),
-    query: str = Body(
-        "Analyze and create comprehensive introductions for key segments",
-        embed=True
-    ),
-    avatar_id: str = Body(DEFAULT_AVATAR_ID, embed=True),
-    voice_id: str = Body(DEFAULT_VOICE_ID, embed=True)
-):
+def create_narrated_video(request: CreateRequest):
     """Queue the narrated-video job and return {job_id, status_url} immediately (HTTP 202)."""
     if AVATAR_PROVIDER == "heygen" and not HEYGEN_API_KEY:
         raise HTTPException(status_code=500, detail="HeyGen API key not configured")
@@ -1196,7 +1245,7 @@ def create_narrated_video(
         JOBS[job_id] = {"job_id": job_id, "status": "queued", "stage": "queued", "created_at": time.time()}
         while len(JOBS) > MAX_JOBS_KEPT:
             JOBS.pop(next(iter(JOBS)))
-    _job_executor.submit(_run_job, job_id, sheetId, query, avatar_id, voice_id)
+    _job_executor.submit(_run_job, job_id, request.transcript_id, request.query, request.avatar_id, request.voice_id)
     return JSONResponse({"job_id": job_id, "status": "queued", "status_url": f"/jobs/{job_id}"}, status_code=202)
 
 
@@ -1212,7 +1261,11 @@ def get_job(job_id: str):
 @app.post("/create-highlight-video") 
 def create_highlight_video(sheetId: str, query: str = Body(..., embed=True)):
     """Legacy endpoint - now creates AI-driven dynamic length videos by default"""
-    return create_narrated_video(sheetId, query, DEFAULT_AVATAR_ID, DEFAULT_VOICE_ID)
+    try:
+        request = CreateRequest(transcript_id=sheetId, query=query)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid sheetId or query.")
+    return create_narrated_video(request)
 
 if AVATAR_PROVIDER == "heygen" and not HEYGEN_API_KEY:
     logger.warning("AVATAR_PROVIDER=heygen but HEYGEN_API_KEY is not set: video creation will return 500")
@@ -1221,6 +1274,7 @@ else:
 
 if __name__ == "__main__":
     import uvicorn
-    google_services()  # fail fast if the service-account key is missing
-    # Localhost by default: the API has no auth and spends HeyGen credits. Set HOST=0.0.0.0 to expose it.
-    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")))
+    check_settings()  # a network address needs API_KEY; Sheets needs SHARE_WITH_EMAIL
+    if TRANSCRIPT_STORE == "sheets":
+        google_services()  # fail fast if the service-account key is missing
+    uvicorn.run(app, host=HOST, port=PORT)

@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Upload a video to the local backend, then ask it to build the avatar-narrated cut.
 
-Usage: python client.py path/to/video.mp4   (start the server first: python main.py)
+Usage: python client.py path/to/video.mp4 [--yes]   (start the server first: python main.py)
 """
+import argparse
 import os
 import sys
 import time
 
 import requests
+from dotenv import load_dotenv
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
+load_dotenv()
 API_BASE = os.getenv("API_BASE", "http://127.0.0.1:8000")
+API_KEY = os.getenv("API_KEY", "")
+HEADERS = {"X-API-Key": API_KEY} if API_KEY else {}
 POLL_SECONDS = 2  # how often to ask the server for job progress
+TIMEOUT = 30  # seconds for a short request
+UPLOAD_TIMEOUT = 3600  # the upload request also transcribes, which can take a long while
 
 # Instruction passed to Gemini when it picks segments and writes the narration.
 NARRATION_QUERY = (
@@ -30,27 +37,33 @@ def fail(msg: str, resp: requests.Response) -> None:
     sys.exit(1)
 
 
-def upload_video(path: str) -> str:
-    """POST the video to /process-video; returns the transcript spreadsheetId."""
+def upload_video(path: str) -> dict:
+    """POST the video to /process-video; returns the reply, which names the transcript."""
     print(f"Uploading {path}")
     with open(path, "rb") as f:
         encoder = MultipartEncoder(fields={"file": (os.path.basename(path), f, "video/mp4")})
-        resp = requests.post(f"{API_BASE}/process-video", data=encoder,
-                             headers={"Content-Type": encoder.content_type})
-    if resp.status_code not in (200, 202):
+        resp = requests.post(f"{API_BASE}/process-video", data=encoder, timeout=(10, UPLOAD_TIMEOUT),
+                             headers={**HEADERS, "Content-Type": encoder.content_type})
+    if resp.status_code != 200:
         fail("Upload failed", resp)
     data = resp.json()
-    print("Upload OK:", data)
-    if not data.get("spreadsheetId"):
-        fail("No spreadsheetId returned", resp)
-    return data["spreadsheetId"]
+    if not data.get("transcript_id"):
+        fail("No transcript id returned", resp)
+    return data
+
+
+def wait_for_review(data: dict) -> None:
+    """Give the person a chance to correct the transcript before narration is written from it."""
+    print(f"Transcript: {data.get('transcript_path') or data.get('spreadsheet_url')}")
+    if sys.stdin.isatty():
+        input("Edit the 'Refined' column if you like, save, then press Enter to continue... ")
 
 
 def wait_for_job(job_id: str) -> dict:
     """Poll GET /jobs/{id} until the narrated video is done; exits on failure."""
     last_stage = None
     while True:
-        resp = requests.get(f"{API_BASE}/jobs/{job_id}")
+        resp = requests.get(f"{API_BASE}/jobs/{job_id}", headers=HEADERS, timeout=TIMEOUT)
         if resp.status_code != 200:
             fail("Job status request failed", resp)
         job = resp.json()
@@ -64,25 +77,27 @@ def wait_for_job(job_id: str) -> dict:
         time.sleep(POLL_SECONDS)
 
 
-def create_avatar_narration(sheet_id: str) -> str:
+def create_avatar_narration(transcript_id: str) -> str:
     """POST to /create-narrated-video, wait for the background job; returns the final video path."""
-    print(f"Creating narrated video for sheet {sheet_id} (can take several minutes)")
-    resp = requests.post(f"{API_BASE}/create-narrated-video",
-                         json={"sheetId": sheet_id, "query": NARRATION_QUERY})
-    if resp.status_code not in (200, 202):
+    print(f"Creating the narrated video (can take several minutes)")
+    resp = requests.post(f"{API_BASE}/create-narrated-video", headers=HEADERS, timeout=TIMEOUT,
+                         json={"transcript_id": transcript_id, "query": NARRATION_QUERY})
+    if resp.status_code != 202:
         fail("Video creation failed", resp)
-    body = resp.json()
-    # 202 = job queued (current server); 200 = finished result (older servers answered synchronously)
-    result = wait_for_job(body["job_id"]) if resp.status_code == 202 else body
-    print("Result:", result)
-    return result.get("final_video_path", "")
+    return wait_for_job(resp.json()["job_id"]).get("final_video_path", "")
 
 
 def main() -> None:
-    if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
-        sys.exit("Usage: python client.py path/to/video.mp4")
-    final_path = create_avatar_narration(upload_video(sys.argv[1]))
-    print(f"Done. Final video: {final_path}")
+    parser = argparse.ArgumentParser(description="Build a narrated cut of a video with the local server.")
+    parser.add_argument("video", help="path to the video file")
+    parser.add_argument("--yes", action="store_true", help="do not stop to review the transcript")
+    args = parser.parse_args()
+    if not os.path.isfile(args.video):
+        sys.exit(f"No such file: {args.video}")
+    data = upload_video(args.video)
+    if not args.yes:
+        wait_for_review(data)
+    print(f"Done. Final video: {create_avatar_narration(data['transcript_id'])}")
 
 
 if __name__ == "__main__":

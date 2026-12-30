@@ -2,7 +2,7 @@
 
 A FastAPI service that turns a video into a shorter cut with a spoken introduction before each of its key moments.
 
-**Pipeline:** upload -> ffmpeg audio -> faster-whisper transcript -> Gemini clean-up -> a transcript file you can edit -> Gemini picks key segments and writes narration -> a narrator clip per segment (your computer's voice by default) -> ffmpeg joins each introduction to its original clip.
+**Pipeline:** upload -> ffmpeg audio -> faster-whisper transcript -> Gemini clean-up -> a transcript file you can edit -> Gemini picks key segments and writes a short introduction for each -> a narrator clip per segment (your computer's voice by default) -> ffmpeg joins each introduction to its original clip.
 
 ## Setup
 Prereqs: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 if needed), [ffmpeg](https://ffmpeg.org/) (with `ffprobe`) on your PATH, and a Gemini API key. A Google service-account key is needed only with `TRANSCRIPT_STORE=sheets`, and a HeyGen key only with `AVATAR_PROVIDER=heygen`.
@@ -12,6 +12,8 @@ uv sync                         # creates .venv from uv.lock
 cp .env.example .env            # then fill in the Gemini key
 ```
 
+To try it without any key: `uv run python scripts/demo.py`. It speaks a sample video with your system voice, runs the whole pipeline with a stand-in for the language model and writes to `Data/demo/`. The first run downloads the Whisper model.
+
 ## Run
 ```bash
 uv run python main.py                  # API on http://127.0.0.1:8000 (interactive docs at /docs)
@@ -19,9 +21,16 @@ uv run python client.py my_video.mp4   # in a second terminal
 ```
 The client uploads the video, then stops so you can edit the transcript (`--yes` skips that). Output lands in `Data/Final_videos/` (git-ignored).
 
+## What the language model may do
+- It sees only the transcript, never the picture. The prompt ([prompts/analyze_v2.txt](prompts/analyze_v2.txt)) asks for introductions that use only what the transcript says. A prompt cannot guarantee that, so read the output before you share it.
+- Every reply is checked. An unusable one is asked for once more; after that the job fails with the reason.
+- Cleaned-up lines are matched by number. A line the model drops or blows up keeps its original text, and the upload reply says how many did.
+- Transcript text is sent as data, apart from the instructions. This lowers the risk that words spoken in a video steer the model, but does not remove it.
+- Each call logs its tokens and time, and a request above `MAX_REQUEST_TOKENS` is not sent.
+
 ## Privacy and access
 - Videos and transcripts stay in `Data/` on your computer. With `TRANSCRIPT_STORE=sheets`, each sheet is shared with `SHARE_WITH_EMAIL` only.
-- The transcript text is sent to Gemini. On the free tier Google may use it to improve its products ([pricing page](https://ai.google.dev/gemini-api/docs/pricing), read 29 December 2026), so do not use it for private recordings.
+- The transcript text is sent to Gemini (nothing is sent with `LLM_PROVIDER=mock`). On the free tier Google may use it to improve its products ([pricing page](https://ai.google.dev/gemini-api/docs/pricing), read 29 December 2026), so do not use it for private recordings.
 - The server listens on `127.0.0.1`, refuses requests made by other websites, and will not start on a network address unless `API_KEY` is set. With a key set, send it as the `X-API-Key` header.
 - Uploads are limited by `MAX_UPLOAD_MB` (500) and `MAX_VIDEO_MINUTES` (60).
 - One job runs at a time. At most `MAX_PENDING_JOBS` (5) can be waiting or running; more get HTTP 429. One ffmpeg run is stopped after `MEDIA_TIMEOUT_SECONDS` (900).
@@ -44,10 +53,10 @@ See `.env.example`. Never commit `.env` or any `*.json` key (they are in `.gitig
 - Tests: `uv run pytest -q` (needs ffmpeg for the composition tests).
 
 ## Narrator provider (no HeyGen account needed)
-`AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (pyttsx3: Windows voices, macOS, or espeak) and shows it over `AVATAR_IMAGE` (or an audio waveform), then plays the original clip. It is free and offline but is a voice-over, not a talking face. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in `main.py`.
+`AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (Windows and macOS voices through pyttsx3; on Linux install `espeak-ng`) and shows it over `AVATAR_IMAGE` (or an audio waveform), then plays the original clip. It is free and offline but is a voice-over, not a talking face. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in `main.py`.
 
 ## Built with
-FastAPI (MIT), Uvicorn (BSD-3-Clause), faster-whisper (MIT), google-generativeai (Apache-2.0), google-api-python-client (Apache-2.0), pyttsx3 (MPL-2.0), Requests (Apache-2.0) and [FFmpeg](https://ffmpeg.org/), which you install separately.
+FastAPI (MIT), Uvicorn (BSD-3-Clause), faster-whisper (MIT), google-genai (Apache-2.0), PyAV (BSD-3-Clause), google-api-python-client (Apache-2.0), pyttsx3 (MPL-2.0), Requests (Apache-2.0) and [FFmpeg](https://ffmpeg.org/), which you install separately.
 
 ## License
 MIT. See [LICENSE](LICENSE).

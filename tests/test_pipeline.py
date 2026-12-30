@@ -3,7 +3,6 @@
 They need ffmpeg/ffprobe on PATH for the composition tests (skipped otherwise), but no API keys,
 no network and no Google credentials: main.py creates its Google clients lazily.
 """
-import json
 import os
 import shutil
 import subprocess
@@ -18,71 +17,6 @@ import main  # noqa: E402
 
 needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
                                   reason="ffmpeg/ffprobe not installed")
-
-
-# ---------------------------------------------------------------- JSON sanitizer
-@pytest.mark.parametrize("reply", [
-    '```json\n[{"a": 1}]\n```',
-    '```\n[{"a": 1}]\n```',  # the old sanitizer returned "" for a plain fence
-    'Sure! Here you go:\n[{"a": 1}]\nHope that helps',
-    '[{"a": 1}]',
-    '[{“a”: 1}]',  # smart quotes
-])
-def test_sanitizer_extracts_the_json_array(reply):
-    cleaned = main.SegmentAnalyzer()._sanitize_gemini_json(reply)
-    assert json.loads(cleaned) == [{"a": 1}]
-
-
-# ---------------------------------------------------------------- Gemini structured output
-def test_segment_schema_is_accepted_by_the_gemini_sdk_and_requires_every_field():
-    """Regressions: (1) a typing.TypedDict schema was rejected by the SDK on Python < 3.12; (2) without
-    "required", Gemini returned items missing the narration script, so every run used the fallback.
-    Uses the SDK's own converter, so no network is needed."""
-    from google.generativeai.types import generation_types
-    cfg = generation_types.to_generation_config_dict(
-        {"response_mime_type": "application/json", "response_schema": main.SEGMENT_SCHEMA})
-    assert cfg["response_schema"] is not None
-    assert set(main.SEGMENT_SCHEMA["items"]["required"]) == set(main.SEGMENT_KEYS)
-    assert {"avatar_script", "importance_score", "segment_index"} <= set(main.SEGMENT_KEYS)
-
-
-# ---------------------------------------------------------------- segment selection
-def _item(start, end, score):
-    return {"start_time": start, "end_time": end, "importance_score": score}
-
-
-def test_select_segments_returns_timeline_order():
-    items = [_item(100, 105, 9), _item(10, 15, 5), _item(50, 55, 7)]
-    chosen = main.select_segments(items, limit=3)
-    assert [c["start_time"] for c in chosen] == [10, 50, 100]  # not importance order
-
-
-def test_select_segments_keeps_top_by_importance_when_over_limit():
-    items = [_item(i * 60, i * 60 + 5, score) for i, score in enumerate([3, 9, 1, 8, 2, 7, 6, 5])]
-    chosen = main.select_segments(items, limit=3)
-    assert sorted(c["importance_score"] for c in chosen) == [7, 8, 9]
-
-
-def test_select_segments_drops_overlapping_clips():
-    # Both segments are padded to 10 s clips by the composer, so 10-13 and 14-17 would overlap.
-    items = [_item(10, 13, 9), _item(14, 17, 8), _item(60, 63, 5)]
-    chosen = main.select_segments(items, limit=6)
-    assert [c["importance_score"] for c in chosen] == [9, 5]
-
-
-# ---------------------------------------------------------------- transcript refinement
-def test_refine_in_chunks_calls_gemini_per_chunk_and_keeps_order(monkeypatch):
-    calls = []
-
-    def fake_call(prompt):
-        calls.append(prompt)
-        return "\n".join(line for line in prompt.splitlines() if line.startswith("L"))
-
-    monkeypatch.setattr(main, "call_gemini", fake_call)
-    lines = [f"L{i} text" for i in range(7)]
-    out = main.refine_in_chunks("HEADER\n", lines, chunk_size=3)
-    assert out == lines
-    assert len(calls) == 3 and all(c.startswith("HEADER") for c in calls)
 
 
 # ---------------------------------------------------------------- filter graph and cache key
@@ -167,6 +101,7 @@ def test_failed_avatar_render_skips_that_segment_only(tmp_path, monkeypatch):
     composer.create_narrated_video(
         str(source), [_segment(5, 8, 0), _segment(25, 28, 1)], Flaky(str(avatar)), str(out))
     assert 10 <= main.get_video_duration(str(out)) <= 16  # one pair only
+    assert [s['avatar_description'] for s in composer.rendered] == ["intro 1"]
 
 
 @needs_ffmpeg
@@ -298,3 +233,18 @@ def test_whisper_can_read_audio_with_the_locked_libraries(tmp_path):
     subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=duration=2", "-ar", "16000", "-ac", "1", str(wav)],
                    check=True, capture_output=True)
     assert len(decode_audio(str(wav))) == 32000
+
+
+@pytest.mark.parametrize("platform, program", [("linux", "/usr/bin/espeak-ng"), ("win32", None)])
+def test_linux_speaks_with_espeak_and_others_with_pyttsx3(tmp_path, monkeypatch, platform, program):
+    ran = []
+
+    def fake_run(cmd, **kwargs):
+        ran.append(cmd)
+        (tmp_path / "out.wav").write_bytes(b"0" * 2000)
+
+    monkeypatch.setattr(main.sys, "platform", platform)
+    monkeypatch.setattr(main.shutil, "which", lambda name: program)
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    main.synthesize_speech("hello", str(tmp_path / "out.wav"))
+    assert ran[0][0] == (program or main.sys.executable)

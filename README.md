@@ -1,8 +1,10 @@
 # Video narration
 
-A FastAPI service that turns a video into a shorter cut with a spoken introduction before each of its key moments.
+A FastAPI service that cuts out the key moments of a video (up to six) and puts a short spoken introduction before each one.
 
 **Pipeline:** upload -> ffmpeg audio -> faster-whisper transcript -> Gemini clean-up -> a transcript file you can edit -> Gemini picks key segments and writes a short introduction for each -> a narrator clip per segment (your computer's voice by default) -> ffmpeg joins each introduction to its original clip.
+
+How the parts fit together: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 Prereqs: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 if needed), [ffmpeg](https://ffmpeg.org/) (with `ffprobe`) on your PATH, and a Gemini API key. A Google service-account key is needed only with `TRANSCRIPT_STORE=sheets`, and a HeyGen key only with `AVATAR_PROVIDER=heygen`.
@@ -28,6 +30,9 @@ The client uploads the video, then stops so you can edit the transcript (`--yes`
 - Transcript text is sent as data, apart from the instructions. This lowers the risk that words spoken in a video steer the model, but does not remove it.
 - Each call logs its tokens and time, and a request above `MAX_REQUEST_TOKENS` is not sent.
 
+## Evaluation
+12 narrated NASA videos, split into 8 for tuning and 4 held back, to compare the current prompt, the first prompt and evenly spaced picks. See [evals/README.md](evals/README.md). There are no results yet: the key lines still have to be marked by hand.
+
 ## Privacy and access
 - Videos and transcripts stay in `Data/` on your computer. With `TRANSCRIPT_STORE=sheets`, each sheet is shared with `SHARE_WITH_EMAIL` only.
 - The transcript text is sent to Gemini (nothing is sent with `LLM_PROVIDER=mock`). On the free tier Google may use it to improve its products ([pricing page](https://ai.google.dev/gemini-api/docs/pricing), read 29 December 2026), so do not use it for private recordings.
@@ -47,13 +52,22 @@ The client uploads the video, then stops so you can edit the transcript (`--yes`
 ## Configuration
 See `.env.example`. Never commit `.env` or any `*.json` key (they are in `.gitignore`).
 
-## Speed and measuring it
+## Speed and tests
 - Narrator clips are produced in parallel (`AVATAR_CONCURRENCY`), identical scripts reuse `Data/avatar_cache/`, and clips are cut in parallel. Each clip is encoded twice (when cut, then when joined to its introduction) and the final join copies the streams. Whisper stays sequential by default (`WHISPER_BATCH_SIZE`). Every stage logs `[TIMING] stage=... seconds=...`.
 - `uv run python scripts/bench.py --label NAME` times audio extraction, Whisper and composition on `test_videos/*.mp4`, or on two videos it makes itself, without calling HeyGen or a language model; `uv run python scripts/bench.py --compare before after` prints the change.
 - Tests: `uv run pytest -q` (needs ffmpeg for the composition tests).
 
 ## Narrator provider (no HeyGen account needed)
 `AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (Windows and macOS voices through pyttsx3; on Linux install `espeak-ng`), then plays the original clip. While the voice speaks it shows a drawn presenter whose mouth follows the loudness of the sound; set `AVATAR_STYLE=waveform` for a waveform, or `AVATAR_IMAGE` for your own picture. It is free and offline. The mouth is not matched to the words, so this is not lip sync. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in [narrate.py](src/video_narrator/narrate.py).
+
+## Limits
+- English speech only.
+- How good the chosen moments and introductions are has not been measured yet.
+- A very short video can come out longer than it went in: each moment is cut at least 10 seconds long and gets an introduction.
+- Each video takes at least two model requests: one clean-up per 100 transcript lines and one to choose the moments. On 30 December 2026 the Gemini free tier stopped answering for `gemini-3.6-flash` at 20 requests a day. Limits differ by model and change, so check yours.
+- The HeyGen narrator and the Google Sheets store have not been run against the real services in this version.
+- Made for one person on one computer: one job at a time, jobs are lost on restart, and there are no user accounts.
+- Tested on Windows 11 and, in CI, on Ubuntu. Not tested on macOS.
 
 ## Built with
 FastAPI (MIT), Uvicorn (BSD-3-Clause), faster-whisper (MIT), google-genai (Apache-2.0), PyAV (BSD-3-Clause), google-api-python-client (Apache-2.0), pyttsx3 (MPL-2.0), Pillow (MIT-CMU), Requests (Apache-2.0) and [FFmpeg](https://ffmpeg.org/), which you install separately.

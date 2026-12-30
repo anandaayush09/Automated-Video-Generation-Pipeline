@@ -1,7 +1,7 @@
 [project]
 name = "video-narration"
 version = "0.1.0"
-description = "Turns a video into a shorter cut with a spoken introduction before each key moment."
+description = "Cuts out the key moments of a video and puts a spoken introduction before each one."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

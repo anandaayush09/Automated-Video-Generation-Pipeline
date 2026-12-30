@@ -14,15 +14,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
-sys.path.insert(0, str(ROOT))
 # Set before the server module is imported: values already set win over the env file.
 os.environ.update({"LLM_PROVIDER": "mock", "TRANSCRIPT_STORE": "local", "AVATAR_PROVIDER": "local",
                    "DATA_DIR": "./Data/demo", "API_KEY": "", "ALLOWED_ORIGINS": ""})
 
 import uvicorn  # noqa: E402
 
-import client  # noqa: E402
-import main  # noqa: E402
+from video_narrator import api, client, media, narrate  # noqa: E402
 
 SCRIPT = (
     "Welcome to this short talk about growing tomatoes at home. "
@@ -35,8 +33,8 @@ SCRIPT = (
 
 def make_sample(path: Path) -> None:
     speech = path.with_suffix(".wav")
-    main.synthesize_speech(SCRIPT, str(speech))
-    main.run_media(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-i", str(speech),
+    narrate.synthesize_speech(SCRIPT, str(speech))
+    media.run_media(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-i", str(speech),
                     "-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-ar", "44100", str(path)])
     speech.unlink()
@@ -46,7 +44,7 @@ def start_server() -> uvicorn.Server:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=port, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     deadline = time.time() + 30
     while not server.started:
@@ -68,8 +66,8 @@ def run() -> None:
         data = client.upload_video(str(sample))
         print(f"Transcript: {data['transcript_path']}")
         final = client.create_avatar_narration(data["transcript_id"])
-        print(f"Done: {final} ({main.get_video_duration(final):.1f} s, from a "
-              f"{main.get_video_duration(str(sample)):.1f} s sample)")
+        print(f"Done: {final} ({media.get_video_duration(final):.1f} s, from a "
+              f"{media.get_video_duration(str(sample)):.1f} s sample)")
     finally:
         server.should_exit = True
 

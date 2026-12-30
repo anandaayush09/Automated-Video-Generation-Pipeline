@@ -4,19 +4,18 @@ import os
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-import analyze
-import main
-import transcripts
-from test_pipeline import _make_clip, needs_ffmpeg
+from video_narrator import analyze, api, config, jobs, store, transcribe
+from helpers import _make_clip, needs_ffmpeg
 
 OWN = "http://127.0.0.1:8000"
 OTHER = "https://attacker.example"
 
 
 def client(address="127.0.0.1"):
-    return TestClient(main.app, base_url=OWN, client=(address, 50000))
+    return TestClient(api.app, base_url=OWN, client=(address, 50000))
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +24,7 @@ def defaults(tmp_path, monkeypatch):
     for name, value in {"API_KEY": "", "ALLOWED_ORIGINS": [], "ALLOWED_HOSTS": [], "HOST": "127.0.0.1",
                         "TRANSCRIPT_STORE": "local", "SHARE_WITH_EMAIL": None, "DATA_DIR": str(tmp_path / "Data"),
                         "MAX_UPLOAD_MB": 500, "MAX_VIDEO_MINUTES": 60}.items():
-        monkeypatch.setattr(main, name, value)
+        monkeypatch.setattr(config, name, value)
 
 
 # ---------------------------------------------------------------- who may call
@@ -36,7 +35,7 @@ def test_another_website_is_refused_and_our_own_page_is_not():
 
 
 def test_a_listed_origin_is_let_through(monkeypatch):
-    monkeypatch.setattr(main, "ALLOWED_ORIGINS", [OTHER])
+    monkeypatch.setattr(config, "ALLOWED_ORIGINS", [OTHER])
     assert client().get("/jobs/x", headers={"origin": OTHER}).status_code == 404
 
 
@@ -52,7 +51,7 @@ def test_other_machines_are_refused_without_a_key():
 
 
 def test_key_is_required_once_it_is_set(monkeypatch):
-    monkeypatch.setattr(main, "API_KEY", "k-123")
+    monkeypatch.setattr(config, "API_KEY", "k-123")
     remote = client("192.168.1.20")
     assert remote.get("/jobs/x").status_code == 401
     assert remote.get("/jobs/x", headers={"x-api-key": "wrong"}).status_code == 401
@@ -61,17 +60,17 @@ def test_key_is_required_once_it_is_set(monkeypatch):
 
 
 def test_network_address_without_a_key_does_not_start(monkeypatch):
-    monkeypatch.setattr(main, "HOST", "0.0.0.0")
+    monkeypatch.setattr(config, "HOST", "0.0.0.0")
     with pytest.raises(RuntimeError, match="API_KEY"):
-        main.check_settings()
-    monkeypatch.setattr(main, "API_KEY", "k-123")
-    main.check_settings()
+        config.check_settings()
+    monkeypatch.setattr(config, "API_KEY", "k-123")
+    config.check_settings()
 
 
 def test_sheets_need_an_address_to_share_with(monkeypatch):
-    monkeypatch.setattr(main, "TRANSCRIPT_STORE", "sheets")
+    monkeypatch.setattr(config, "TRANSCRIPT_STORE", "sheets")
     with pytest.raises(RuntimeError, match="SHARE_WITH_EMAIL"):
-        main.check_settings()
+        config.check_settings()
 
 
 # ---------------------------------------------------------------- uploads
@@ -80,13 +79,13 @@ def _upload(path_or_bytes, name="clip.mp4"):
 
 
 def _stored_uploads():
-    folder = os.path.join(main.DATA_DIR, "Original_videos")
+    folder = os.path.join(config.DATA_DIR, "Original_videos")
     return os.listdir(folder) if os.path.isdir(folder) else []
 
 
 @pytest.mark.parametrize("megabytes", [1.5, 3])  # caught while copying, and by the declared length
 def test_upload_over_the_limit_is_refused_and_leaves_nothing(monkeypatch, megabytes):
-    monkeypatch.setattr(main, "MAX_UPLOAD_MB", 1)
+    monkeypatch.setattr(config, "MAX_UPLOAD_MB", 1)
     assert _upload(b"\0" * int(megabytes * 1024 * 1024)).status_code == 413
     assert _stored_uploads() == []
 
@@ -100,7 +99,7 @@ def test_a_file_that_is_not_a_video_is_refused_and_removed():
 def test_a_video_over_the_length_limit_is_refused(tmp_path, monkeypatch):
     clip = tmp_path / "long.mp4"
     _make_clip(clip, 640, 360, seconds=10)
-    monkeypatch.setattr(main, "MAX_VIDEO_MINUTES", 0.1)
+    monkeypatch.setattr(config, "MAX_VIDEO_MINUTES", 0.1)
     assert _upload(clip.read_bytes()).status_code == 413
     assert _stored_uploads() == []
 
@@ -114,8 +113,8 @@ def _no_google():
 def test_default_run_keeps_the_transcript_on_this_computer(tmp_path, monkeypatch):
     clip = tmp_path / "talk.mp4"
     _make_clip(clip, 640, 360, seconds=10)
-    monkeypatch.setattr(main, "google_services", _no_google)
-    monkeypatch.setattr(main, "transcribe_audio", lambda path: [{"start": 1.0, "end": 4.0, "text": "hello there"}])
+    monkeypatch.setattr(store, "google_services", _no_google)
+    monkeypatch.setattr(transcribe, "transcribe_audio", lambda path: [{"start": 1.0, "end": 4.0, "text": "hello there"}])
     monkeypatch.setattr(analyze, "refine", lambda texts, usage=None, chunk_size=100: (texts, 0))
 
     response = _upload(clip.read_bytes(), name="..\\..\\my talk.mp4")
@@ -131,17 +130,17 @@ def test_default_run_keeps_the_transcript_on_this_computer(tmp_path, monkeypatch
 def test_a_sheet_is_shared_with_the_owner_only(monkeypatch):
     sheets, drive = MagicMock(), MagicMock()
     sheets.spreadsheets.return_value.create.return_value.execute.return_value = {"spreadsheetId": "sheet123"}
-    assert transcripts.create_sheet(sheets, drive, "title", [["a"]], "owner@example.com") == "sheet123"
+    assert store.create_sheet(sheets, drive, "title", [["a"]], "owner@example.com") == "sheet123"
     shared = [call.kwargs["body"] for call in drive.permissions.return_value.create.call_args_list]
     assert shared == [{"type": "user", "role": "writer", "emailAddress": "owner@example.com"}]
 
 
 def test_text_that_looks_like_a_formula_stays_text(tmp_path):
-    rows = [transcripts.HEADER, [0, 1.0, 2.0, "", "", "=HYPERLINK(\"x\")", "- yes", 0, "", 1.0, "", "", "", "", ""]]
-    path = transcripts.write_csv(str(tmp_path), "abc", rows)
+    rows = [store.HEADER, [0, 1.0, 2.0, "", "", "=HYPERLINK(\"x\")", "- yes", 0, "", 1.0, "", "", "", "", ""]]
+    path = store.write_csv(str(tmp_path), "abc", rows)
     with open(path, encoding="utf-8-sig") as f:
         assert "'=HYPERLINK" in f.read()
-    stored = transcripts.read_csv(str(tmp_path), "abc")[0]
+    stored = store.read_csv(str(tmp_path), "abc")[0]
     assert stored[5] == "=HYPERLINK(\"x\")" and stored[6] == "- yes"
 
 
@@ -163,14 +162,14 @@ def test_unknown_or_path_like_ids_are_not_found():
 
 def test_the_video_comes_from_our_record_not_from_outside(tmp_path, monkeypatch):
     """A sheet title or a record with folders in it must not reach a file outside the upload folder."""
-    folder = os.path.join(main.DATA_DIR, "transcripts")
+    folder = os.path.join(config.DATA_DIR, "transcripts")
     row = [0, 1.0, 4.0, "", "", "hello", "hello", 0, "", 3.0, "", "", "", "", ""]
-    transcripts.write_csv(folder, "abc", [transcripts.HEADER, row])
-    transcripts.save_record(folder, "abc", "local", "..\\..\\secret.mp4")
+    store.write_csv(folder, "abc", [store.HEADER, row])
+    store.save_record(folder, "abc", "local", "..\\..\\secret.mp4")
     with open(os.path.join(folder, "abc.json"), encoding="utf-8") as f:
         assert json.load(f)["video"] == "secret.mp4"
 
     monkeypatch.setattr(analyze, "pick_segments", lambda *a: [{"estimated_duration": 1, "topic_summary": "t"}])
-    with pytest.raises(main.HTTPException) as missing:
-        main.run_create_video("abc", "q", "a", "v")
+    with pytest.raises(HTTPException) as missing:
+        jobs.run_create_video("abc", "q", "a", "v")
     assert missing.value.status_code == 404 and "secret" not in str(missing.value.detail)

@@ -6,9 +6,8 @@ import subprocess
 import pytest
 from PIL import ImageChops
 
-import main
-import presenter
-from test_pipeline import needs_ffmpeg
+from video_narrator import compose, config, media, narrate, presenter
+from helpers import needs_ffmpeg
 
 RATE = presenter.SAMPLE_RATE
 
@@ -49,18 +48,18 @@ def _speech(seconds):
 @needs_ffmpeg
 @pytest.mark.parametrize("style, drawn", [("presenter", True), ("waveform", False)])
 def test_the_clip_is_as_long_as_the_speech(tmp_path, monkeypatch, style, drawn):
-    monkeypatch.setattr(main, "synthesize_speech", _speech(4))
-    monkeypatch.setattr(main, "AVATAR_IMAGE", "")
-    monkeypatch.setattr(main, "AVATAR_STYLE", style)
+    monkeypatch.setattr(narrate, "synthesize_speech", _speech(4))
+    monkeypatch.setattr(config, "AVATAR_IMAGE", "")
+    monkeypatch.setattr(config, "AVATAR_STYLE", style)
     used = []
     monkeypatch.setattr(presenter, "write_frames", lambda *a, _real=presenter.write_frames: used.append(1) or _real(*a))
 
     out = tmp_path / "clip.mp4"
-    main.LocalVoiceAvatarGenerator().wait_and_download({"script": "hello"}, str(out))
+    narrate.LocalVoiceAvatarGenerator().wait_and_download({"script": "hello"}, str(out))
 
     assert bool(used) == drawn
-    assert abs(main.get_video_duration(str(out)) - 4) < 0.3
-    info = main.probe_video(str(out))
+    assert abs(media.get_video_duration(str(out)) - 4) < 0.3
+    info = media.probe_video(str(out))
     assert (info["width"], info["height"]) == (640, 360)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mp4"]  # frames and audio are removed
 
@@ -68,7 +67,7 @@ def test_the_clip_is_as_long_as_the_speech(tmp_path, monkeypatch, style, drawn):
 def test_a_cached_clip_is_not_reused_for_another_look(monkeypatch):
     seen = set()
     for style, image in (("presenter", ""), ("waveform", ""), ("presenter", "face.png")):
-        monkeypatch.setattr(main, "AVATAR_STYLE", style)
-        monkeypatch.setattr(main, "AVATAR_IMAGE", image)
-        seen.add(main.avatar_cache_path("hello"))
+        monkeypatch.setattr(config, "AVATAR_STYLE", style)
+        monkeypatch.setattr(config, "AVATAR_IMAGE", image)
+        seen.add(compose.avatar_cache_path("hello"))
     assert len(seen) == 3

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -70,6 +71,8 @@ ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(","
 ALLOWED_HOSTS = [h.strip().lower() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()]
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "500"))
 MAX_VIDEO_MINUTES = float(os.getenv("MAX_VIDEO_MINUTES", "60"))
+MEDIA_TIMEOUT_SECONDS = int(os.getenv("MEDIA_TIMEOUT_SECONDS", "900"))  # for one ffmpeg or ffprobe run
+MAX_PENDING_JOBS = int(os.getenv("MAX_PENDING_JOBS", "5"))  # queued or running at the same time
 
 # Who produces the narrator clip: "local" = free offline text-to-speech voice-over on a still image
 # (default, no account needed); "heygen" = paid talking-avatar API (needs HEYGEN_API_KEY and credits).
@@ -209,24 +212,30 @@ def refine_in_chunks(header: str, lines: list, chunk_size: int = None) -> list:
         refined += call_gemini(header + "\n".join(lines[i:i + chunk_size]) + "\n").splitlines()
     return refined
 
+def run_media(cmd: list, check: bool = True) -> subprocess.CompletedProcess:
+    """Run ffmpeg or ffprobe with a time limit, so one damaged file cannot hang the service."""
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                          timeout=MEDIA_TIMEOUT_SECONDS, check=check)
+
+
 def extract_audio_with_ffmpeg(video_path, audio_path):
     try:
-        subprocess.run([
+        run_media([
             'ffmpeg', '-y', '-i', video_path,
             '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1',  # 16 kHz = Whisper's native rate
             audio_path
-        ], check=True, capture_output=True, text=True)
+        ])
     except subprocess.CalledProcessError as e:
         logger.error(f"FFmpeg failed (code {e.returncode}): {e.stderr}")
         raise
 
 def get_video_duration(path: str) -> float:
-    result = subprocess.run([
+    result = run_media([
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         path
-    ], capture_output=True, text=True, check=True)
+    ])
     return float(result.stdout.strip())
 
 @functools.lru_cache(maxsize=1)
@@ -642,7 +651,7 @@ class LocalVoiceAvatarGenerator:
             with timed("tts"):
                 synthesize_speech(handle["script"], wav_path)
             with timed("narration_video"):
-                subprocess.run(self._ffmpeg_cmd(wav_path, output_path), check=True, capture_output=True)
+                run_media(self._ffmpeg_cmd(wav_path, output_path))
         finally:
             if os.path.exists(wav_path):
                 os.remove(wav_path)
@@ -673,14 +682,33 @@ def make_avatar_generator():
 
 
 # --- Video composition ---
+MAX_FPS = 60
+
+
+def pick_frame_rate(average: str, nominal: str) -> str:
+    """The rate to normalise to. The average is what a variable-rate video really plays at; the nominal
+    rate of such a file can be huge (1000/1)."""
+    for rate in (average, nominal):
+        top, _, bottom = rate.partition("/")
+        try:
+            value = float(top) / float(bottom or 1)
+        except (ValueError, ZeroDivisionError):
+            continue
+        if value > 0:
+            return rate if value <= MAX_FPS else str(MAX_FPS)
+    return "25"
+
+
 def probe_video(path: str) -> dict:
     """Width/height (made even, as yuv420p needs) and frame rate of the first video stream."""
-    out = subprocess.run([
+    out = run_media([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate", "-of", "csv=p=0", path
-    ], capture_output=True, text=True, check=True).stdout.strip().split(",")
-    width, height = int(out[0]), int(out[1])
-    return {"width": width - width % 2, "height": height - height % 2, "fps": out[2]}
+        "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate", "-of", "default=noprint_wrappers=1", path
+    ]).stdout
+    info = dict(line.split("=", 1) for line in out.split() if "=" in line)
+    width, height = int(info["width"]), int(info["height"])
+    fps = pick_frame_rate(info.get("avg_frame_rate", ""), info.get("r_frame_rate", ""))
+    return {"width": width - width % 2, "height": height - height % 2, "fps": fps}
 
 
 def build_transition_filter(width: int, height: int, fps: str) -> str:
@@ -765,11 +793,11 @@ class AvatarVideoComposer:
         ]
         try:
             with timed("cut_segment"):
-                subprocess.run(cmd, check=True, capture_output=True)
-            audio_check = subprocess.run([
+                run_media(cmd)
+            audio_check = run_media([
                 "ffprobe", "-v", "error", "-select_streams", "a:0",
                 "-show_entries", "stream=duration", "-of", "csv=p=0", segment_path
-            ], capture_output=True, text=True)
+            ], check=False)
             if audio_check.returncode == 0 and audio_check.stdout.strip():
                 logger.info(f"[COMPOSER] Extracted segment {i+1}: {duration:.1f}s with audio")
                 return {'path': segment_path, 'duration': duration, 'avatar_video': avatar_data, 'has_audio': True}
@@ -779,10 +807,23 @@ class AvatarVideoComposer:
         return None
 
     def create_narrated_video(self, original_video: str, analyzed_segments: list,
-                                          avatar_generator, output_path: str,
-                                          avatar_id: str = None, voice_id: str = None,
-                                          progress=None) -> str:
-        """Create the narrated video: avatar renders in parallel, clips cut in parallel, then joined."""
+                              avatar_generator, output_path: str,
+                              avatar_id: str = None, voice_id: str = None,
+                              progress=None) -> str:
+        """Create the narrated video. Each job works in a folder of its own, removed afterwards whether
+        the job worked or not."""
+        shared_dir = self.temp_dir
+        self.temp_dir = tempfile.mkdtemp(prefix="job_", dir=shared_dir)
+        try:
+            return self._build(original_video, analyzed_segments, avatar_generator, output_path,
+                               avatar_id, voice_id, progress)
+        finally:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+            self.temp_dir = shared_dir
+
+    def _build(self, original_video, analyzed_segments, avatar_generator, output_path,
+               avatar_id, voice_id, progress) -> str:
+        """Avatar renders in parallel, clips cut in parallel, then joined."""
         progress = progress or (lambda stage: None)
         logger.info(f"[COMPOSER] Creating narrated video with {len(analyzed_segments)} segments")
 
@@ -829,7 +870,7 @@ class AvatarVideoComposer:
         ]
         try:
             with timed("transition_encode"):
-                subprocess.run(cmd, check=True, capture_output=True)
+                run_media(cmd)
             logger.info(f"[COMPOSER] Created transition segment {i+1}")
             return transition_path
         except Exception as e:
@@ -854,21 +895,20 @@ class AvatarVideoComposer:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         base = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_file]
-        copy_cmd = base + ["-c", "copy", "-movflags", "+faststart", output_path]
+        unfinished = os.path.join(self.temp_dir, "final.mp4")  # moved into place only once complete
+        copy_cmd = base + ["-c", "copy", "-movflags", "+faststart", unfinished]
         reencode_cmd = base + ["-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
                                "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-                               "-map", "0:v:0", "-map", "0:a:0", "-movflags", "+faststart", output_path]
+                               "-map", "0:v:0", "-map", "0:a:0", "-movflags", "+faststart", unfinished]
         try:
             with timed("final_concat"):
                 try:
-                    subprocess.run(copy_cmd, check=True, capture_output=True, text=True)
+                    run_media(copy_cmd)
                 except subprocess.CalledProcessError as e:
                     logger.warning(f"Stream-copy concat failed ({e.stderr[-200:]}); re-encoding instead")
-                    subprocess.run(reencode_cmd, check=True, capture_output=True, text=True)
+                    run_media(reencode_cmd)
+            shutil.move(unfinished, output_path)
             logger.info(f"[COMPOSER] Final video created: {output_path}")
-            self._cleanup_temp_files([concat_file] + processed_segments +
-                                     [s['path'] for s in video_segments] +
-                                     [s['avatar_video']['path'] for s in video_segments])
             return output_path
         except subprocess.CalledProcessError as e:
             logger.error(f"FFmpeg composition failed: {e.stderr}")
@@ -882,17 +922,15 @@ class AvatarVideoComposer:
                 "-af", "silencedetect=noise=-30dB:duration=0.5",
                 "-f", "null", "-", "-hide_banner"
             ]
-            result = subprocess.run(detect_cmd, capture_output=True, text=True)
+            result = run_media(detect_cmd, check=False)
+            starts = re.findall(r"silence_start: (-?[\d.]+)", result.stderr)
+            ends = re.findall(r"silence_end: (-?[\d.]+)", result.stderr)
+            # Only silence that lasts to the end is trimmed: the narrator may pause and then carry on.
+            trailing = bool(starts) and (len(ends) < len(starts)
+                                         or float(ends[-1]) >= get_video_duration(video_path) - 0.25)
+            last_silence_start = float(starts[-1]) if trailing else 0.0
 
-            last_silence_start = None
-            for line in result.stderr.split('\n'):
-                if "silence_start" in line:
-                    try:
-                        last_silence_start = float(line.split("silence_start: ")[1].split()[0])
-                    except (IndexError, ValueError):
-                        continue
-
-            if last_silence_start and last_silence_start > 2.0:
+            if last_silence_start > 2.0:
                 trimmed_path = video_path.replace('.mp4', '_trimmed.mp4')
                 trim_cmd = [
                     "ffmpeg", "-y",
@@ -902,22 +940,13 @@ class AvatarVideoComposer:
                     "-c:v", "copy", "-c:a", "aac",
                     trimmed_path
                 ]
-                subprocess.run(trim_cmd, check=True, capture_output=True)
+                run_media(trim_cmd)
                 os.remove(video_path)
                 os.rename(trimmed_path, video_path)
                 logger.info(f"[COMPOSER] Trimmed avatar video to {last_silence_start + 0.5:.1f}s")
         except Exception as e:
             logger.warning(f"Avatar trimming failed: {e}")
         return video_path
-
-    def _cleanup_temp_files(self, file_paths: list):
-        """Clean up temporary files"""
-        for file_path in file_paths:
-            try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-            except Exception as e:
-                logger.warning(f"Failed to cleanup {file_path}: {e}")
 
 # --- ENHANCED API ENDPOINTS ---
 
@@ -1073,6 +1102,9 @@ def process_video(file: UploadFile = File(...)):
 
     except HTTPException:
         raise
+    except subprocess.TimeoutExpired:
+        logger.exception("A video processing step timed out")
+        raise HTTPException(status_code=500, detail="A video processing step took too long (MEDIA_TIMEOUT_SECONDS).")
     except Exception:
         logger.exception("Error in process_video endpoint")
         raise HTTPException(status_code=500, detail="Internal server error during video processing.")
@@ -1202,12 +1234,13 @@ def run_create_video(sheet_id: str, query: str, avatar_id: str, voice_id: str, p
 JOBS: dict = {}
 _jobs_lock = threading.Lock()
 _job_executor = ThreadPoolExecutor(max_workers=1)
-MAX_JOBS_KEPT = 50
+MAX_JOBS_KEPT = 50  # finished jobs whose results stay readable
+FINISHED = ("done", "failed")
 
 
 def _set_job(job_id: str, **fields):
     with _jobs_lock:
-        JOBS[job_id].update(fields)
+        JOBS.get(job_id, {}).update(fields)
 
 
 def _run_job(job_id: str, sheet_id: str, query: str, avatar_id: str, voice_id: str):
@@ -1219,6 +1252,10 @@ def _run_job(job_id: str, sheet_id: str, query: str, avatar_id: str, voice_id: s
         _set_job(job_id, status="done", stage="done", result=result)
     except HTTPException as e:
         _set_job(job_id, status="failed", error=e.detail)
+    except subprocess.TimeoutExpired:
+        logger.exception("A video processing step timed out")
+        _set_job(job_id, status="failed",
+                 error=f"A video processing step took longer than {MEDIA_TIMEOUT_SECONDS} seconds.")
     except Exception as e:
         logger.exception("Error in create video job")
         _set_job(job_id, status="failed", error=str(e))
@@ -1242,9 +1279,12 @@ def create_narrated_video(request: CreateRequest):
         raise HTTPException(status_code=500, detail="HeyGen API key not configured")
     job_id = uuid.uuid4().hex
     with _jobs_lock:
+        if sum(job["status"] not in FINISHED for job in JOBS.values()) >= MAX_PENDING_JOBS:
+            raise HTTPException(status_code=429, detail="Too many jobs are waiting. Try again when one has finished.")
+        finished = [key for key, job in JOBS.items() if job["status"] in FINISHED]
+        for key in finished[:max(0, len(finished) - MAX_JOBS_KEPT)]:  # never a job that has not run yet
+            del JOBS[key]
         JOBS[job_id] = {"job_id": job_id, "status": "queued", "stage": "queued", "created_at": time.time()}
-        while len(JOBS) > MAX_JOBS_KEPT:
-            JOBS.pop(next(iter(JOBS)))
     _job_executor.submit(_run_job, job_id, request.transcript_id, request.query, request.avatar_id, request.voice_id)
     return JSONResponse({"job_id": job_id, "status": "queued", "status_url": f"/jobs/{job_id}"}, status_code=202)
 

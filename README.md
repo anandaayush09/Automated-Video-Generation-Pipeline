@@ -53,10 +53,10 @@ See `.env.example`. Never commit `.env` or any `*.json` key (they are in `.gitig
 - Tests: `uv run pytest -q` (needs ffmpeg for the composition tests).
 
 ## Narrator provider (no HeyGen account needed)
-`AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (Windows and macOS voices through pyttsx3; on Linux install `espeak-ng`) and shows it over `AVATAR_IMAGE` (or an audio waveform), then plays the original clip. It is free and offline but is a voice-over, not a talking face. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in `main.py`.
+`AVATAR_PROVIDER=local` (default) turns each narration script into speech with your computer's own voice (Windows and macOS voices through pyttsx3; on Linux install `espeak-ng`), then plays the original clip. While the voice speaks it shows a drawn presenter whose mouth follows the loudness of the sound; set `AVATAR_STYLE=waveform` for a waveform, or `AVATAR_IMAGE` for your own picture. It is free and offline. The mouth is not matched to the words, so this is not lip sync. `AVATAR_PROVIDER=heygen` uses the paid HeyGen avatar API (`HEYGEN_API_KEY` plus credits). Pick a voice with `TTS_VOICE`. Other providers can be added by implementing `submit()` and `wait_and_download()`; see `LocalVoiceAvatarGenerator` in `main.py`.
 
 ## Built with
-FastAPI (MIT), Uvicorn (BSD-3-Clause), faster-whisper (MIT), google-genai (Apache-2.0), PyAV (BSD-3-Clause), google-api-python-client (Apache-2.0), pyttsx3 (MPL-2.0), Requests (Apache-2.0) and [FFmpeg](https://ffmpeg.org/), which you install separately.
+FastAPI (MIT), Uvicorn (BSD-3-Clause), faster-whisper (MIT), google-genai (Apache-2.0), PyAV (BSD-3-Clause), google-api-python-client (Apache-2.0), pyttsx3 (MPL-2.0), Pillow (MIT-CMU), Requests (Apache-2.0) and [FFmpeg](https://ffmpeg.org/), which you install separately.
 
 ## License
 MIT. See [LICENSE](LICENSE).

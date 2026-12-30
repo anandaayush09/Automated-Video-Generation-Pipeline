@@ -34,10 +34,10 @@ def test_a_full_queue_says_so(monkeypatch):
 def test_only_finished_jobs_are_forgotten(monkeypatch):
     monkeypatch.setattr(jobs, "run_create_video", lambda *a, **k: {})
     jobs.JOBS.update({"waiting": {"job_id": "waiting", "status": "queued"}})
-    jobs.JOBS.update(_jobs("done", jobs.MAX_JOBS_KEPT + 5, "d"))
+    jobs.JOBS.update(_jobs("done", jobs.MAX_JOBS_KEPT + 5, "old"))  # not hex, unlike a new id
     assert client().post("/create-narrated-video", json={"transcript_id": "abc"}).status_code == 202
-    assert "waiting" in jobs.JOBS and "d0" not in jobs.JOBS
-    assert len([j for j in jobs.JOBS.values() if j["job_id"].startswith("d")]) <= jobs.MAX_JOBS_KEPT
+    assert "waiting" in jobs.JOBS and "old0" not in jobs.JOBS
+    assert len([j for j in jobs.JOBS.values() if j["job_id"].startswith("old")]) <= jobs.MAX_JOBS_KEPT
 
 
 def test_a_step_that_hangs_fails_the_job_with_a_readable_reason(monkeypatch):

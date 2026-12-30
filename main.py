@@ -34,6 +34,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 import analyze
 import llm
+import presenter
 import security
 import transcripts
 from analyze import MIN_CLIP_SECONDS
@@ -78,6 +79,7 @@ AVATAR_PROVIDER = os.getenv("AVATAR_PROVIDER", "local").lower()
 TTS_VOICE = os.getenv("TTS_VOICE", "")  # part of an installed voice's name; empty = system default
 TTS_RATE = int(os.getenv("TTS_RATE", "175"))  # words per minute
 AVATAR_IMAGE = os.getenv("AVATAR_IMAGE", "")  # optional picture shown during local narration
+AVATAR_STYLE = os.getenv("AVATAR_STYLE", "presenter").lower()  # without a picture: "presenter" or "waveform"
 
 # HeyGen Configuration - ENHANCED
 HEYGEN_API_KEY = os.getenv("HEYGEN_API_KEY")
@@ -120,6 +122,8 @@ def drive_api():
 
 def check_settings() -> None:
     """Stop early on settings that cannot work or are not safe."""
+    if AVATAR_STYLE not in ("presenter", "waveform"):
+        raise RuntimeError(f"AVATAR_STYLE={AVATAR_STYLE!r}: use 'presenter' or 'waveform'.")
     if llm.provider() not in llm.PROVIDERS:
         raise RuntimeError(f"LLM_PROVIDER={llm.provider()!r}: use 'gemini' or 'mock'.")
     if TRANSCRIPT_STORE not in ("local", "sheets"):
@@ -412,8 +416,9 @@ def synthesize_speech(text: str, wav_path: str) -> None:
 
 
 class LocalVoiceAvatarGenerator:
-    """Free stand-in for HeyGen: a text-to-speech voice-over on a still image (AVATAR_IMAGE) or, without
-    one, an audio waveform. Same submit()/wait_and_download() interface, so the composer cannot tell."""
+    """Free stand-in for HeyGen: a text-to-speech voice-over on a still image (AVATAR_IMAGE), a drawn
+    presenter (the default) or an audio waveform. Same submit()/wait_and_download() interface, so the
+    composer cannot tell."""
 
     def submit(self, script: str, avatar_id: str = None, voice_id: str = None,
                estimated_duration: int = None) -> dict:
@@ -426,16 +431,31 @@ class LocalVoiceAvatarGenerator:
             with timed("tts"):
                 synthesize_speech(handle["script"], wav_path)
             with timed("narration_video"):
-                run_media(self._ffmpeg_cmd(wav_path, output_path))
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(output_path) or ".") as work:
+                    frames = self._presenter_frames(wav_path, work)
+                    run_media(self._ffmpeg_cmd(wav_path, output_path, frames))
         finally:
             if os.path.exists(wav_path):
                 os.remove(wav_path)
         return output_path
 
     @staticmethod
-    def _ffmpeg_cmd(wav_path: str, output_path: str) -> list:
+    def _presenter_frames(wav_path: str, folder: str):
+        """Draw the presenter's frames for this speech, or None when another picture is shown."""
+        if (AVATAR_IMAGE and os.path.isfile(AVATAR_IMAGE)) or AVATAR_STYLE != "presenter":
+            return None
+        audio = os.path.join(folder, "speech.raw")
+        run_media(["ffmpeg", "-y", "-i", wav_path, "-f", "s16le", "-ac", "1", "-ar", str(presenter.SAMPLE_RATE), audio])
+        with open(audio, "rb") as f:
+            return presenter.write_frames(presenter.mouth_levels(f.read()), folder)
+
+    @staticmethod
+    def _ffmpeg_cmd(wav_path: str, output_path: str, frames: str = None) -> list:
         encode = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                   "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-shortest", output_path]
+        if frames:
+            return (["ffmpeg", "-y", "-framerate", str(presenter.FPS), "-i", frames, "-i", wav_path,
+                     "-map", "0:v", "-map", "1:a"] + encode)
         if AVATAR_IMAGE and os.path.isfile(AVATAR_IMAGE):
             return (["ffmpeg", "-y", "-loop", "1", "-framerate", "25", "-i", AVATAR_IMAGE, "-i", wav_path,
                      "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
@@ -499,7 +519,8 @@ def build_transition_filter(width: int, height: int, fps: str) -> str:
 
 def avatar_cache_path(script: str, avatar_id: str = None, voice_id: str = None) -> str:
     """Same script + avatar + voice + size gives the same render, so re-runs cost no HeyGen credits."""
-    key = f"{AVATAR_PROVIDER}|{script}|{avatar_id or DEFAULT_AVATAR_ID}|{voice_id or DEFAULT_VOICE_ID}|{TTS_VOICE}|{TTS_RATE}|640x360"
+    key = (f"{AVATAR_PROVIDER}|{script}|{avatar_id or DEFAULT_AVATAR_ID}|{voice_id or DEFAULT_VOICE_ID}|"
+           f"{TTS_VOICE}|{TTS_RATE}|{AVATAR_STYLE}|{AVATAR_IMAGE}|640x360")
     return os.path.join(AVATAR_CACHE_DIR, hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".mp4")
 
 
